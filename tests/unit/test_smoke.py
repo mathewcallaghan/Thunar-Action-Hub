@@ -17,7 +17,7 @@ def test_package_imports_with_version(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(importlib.metadata, "version", _missing)
     reloaded = importlib.reload(thunar_action_hub)
-    assert reloaded.__version__ == "0.1.1"
+    assert reloaded.__version__ == "0.1.2"
     monkeypatch.undo()
     importlib.reload(thunar_action_hub)
 

@@ -33,6 +33,7 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     build_text = build_script.read_text(encoding="utf-8")
     assert "APPIMAGE_EXTRACT_AND_RUN=1" in build_text
     assert "--collect-data thunar_action_hub" in build_text
+    assert "--collect-binaries PyQt6" in build_text
     assert "--copy-metadata thunar-action-hub" in build_text
     assert "sha256sum -c -" in build_text
     assert "continuous" not in build_text
@@ -40,13 +41,17 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     assert 'export GIO_EXTRA_MODULES=""' in build_text
     assert 'export QT_IM_MODULE="${QT_IM_MODULE:-compose}"' in build_text
     assert 'export XMODIFIERS="${XMODIFIERS:-@im=none}"' in build_text
-    assert 'rm -f "$APPDIR/usr/bin/_internal"/libxkbcommon*.so*' in build_text
+    assert (
+        'find "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub" '
+        '-name "libxkbcommon*.so*"' in build_text
+    )
     assert (
         'export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/bin/_internal:'
         '${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"'
         in build_text
     )
     assert 'export QT_XKB_CONFIG_ROOT="${QT_XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"' in build_text
+    assert 'export XKB_CONFIG_ROOT="${XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"' in build_text
     assert (
         'export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"'
         in build_text
