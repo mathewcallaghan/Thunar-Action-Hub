@@ -40,8 +40,9 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     assert 'export GIO_EXTRA_MODULES=""' in build_text
     assert 'export QT_IM_MODULE="${QT_IM_MODULE:-compose}"' in build_text
     assert 'export XMODIFIERS="${XMODIFIERS:-@im=none}"' in build_text
+    assert 'rm -f "$APPDIR/usr/bin/_internal"/libxkbcommon*.so*' in build_text
     assert (
-        'export LD_LIBRARY_PATH="${HERE}/usr/bin/_internal:${HERE}/usr/lib:'
+        'export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/bin/_internal:'
         '${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"'
         in build_text
     )

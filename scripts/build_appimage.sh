@@ -73,6 +73,7 @@ python3 -m PyInstaller \
     "$ROOT_DIR/src/thunar_action_hub/__main__.py"
 
 cp -a "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub/." "$APPDIR/usr/bin/"
+rm -f "$APPDIR/usr/bin/_internal"/libxkbcommon*.so*
 
 shopt -s nullglob
 for lib_dir in /usr/lib/*-linux-gnu /usr/lib64 /usr/lib; do
@@ -87,7 +88,7 @@ cat << 'APPRUN' > "$APPDIR/AppRun"
 #!/usr/bin/env bash
 set -euo pipefail
 HERE="$(dirname "$(readlink -f "$0")")"
-export LD_LIBRARY_PATH="${HERE}/usr/bin/_internal:${HERE}/usr/lib:${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/bin/_internal:${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export QT_XKB_CONFIG_ROOT="${QT_XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export QT_IM_MODULE="${QT_IM_MODULE:-compose}"
