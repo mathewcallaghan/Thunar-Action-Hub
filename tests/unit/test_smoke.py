@@ -1,0 +1,37 @@
+import importlib
+import importlib.metadata
+from pathlib import Path
+
+import pytest
+from PyQt6.QtWidgets import QApplication
+
+import thunar_action_hub
+
+
+def test_package_imports_with_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert isinstance(thunar_action_hub.__version__, str)
+    assert thunar_action_hub.__version__ != ""
+
+    def _missing(_name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError("thunar-action-hub")
+
+    monkeypatch.setattr(importlib.metadata, "version", _missing)
+    reloaded = importlib.reload(thunar_action_hub)
+    assert reloaded.__version__ == "0.1.0"
+    monkeypatch.undo()
+    importlib.reload(thunar_action_hub)
+
+
+def test_qapp_initializes_headlessly(qapp: QApplication) -> None:
+    assert QApplication.instance() is qapp
+
+
+def test_xdg_and_home_are_isolated(
+    isolated_env: dict[str, Path],
+    tmp_home: Path,
+    xdg_config_home: Path,
+    xdg_data_home: Path,
+) -> None:
+    assert Path.home() == tmp_home
+    assert isolated_env["XDG_CONFIG_HOME"] == xdg_config_home
+    assert isolated_env["XDG_DATA_HOME"] == xdg_data_home

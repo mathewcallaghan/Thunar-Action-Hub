@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+# Auto-activate local .venv if present and not already active
+if [ -z "${VIRTUAL_ENV:-}" ] && [ -f ".venv/bin/activate" ]; then
+    set +u
+    source .venv/bin/activate
+    set -u
+fi
+
+if ! python3 -m PyInstaller --version >/dev/null 2>&1; then
+    echo "Error: PyInstaller is required (pip install pyinstaller)." >&2
+    exit 1
+fi
+
+ARCH="${ARCH:-$(uname -m)}"
+APPIMAGETOOL_VERSION="1.9.1"
+case "$ARCH" in
+    x86_64) APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0" ;;
+    aarch64) APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158" ;;
+    *)
+        echo "Error: No pinned SHA-256 checksum configured for architecture '$ARCH'." >&2
+        exit 1
+        ;;
+esac
+
+APPIMAGETOOL_BIN="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
+if [ -z "$APPIMAGETOOL_BIN" ]; then
+    TOOLS_DIR="$ROOT_DIR/build/tools"
+    CACHED_TOOL="$TOOLS_DIR/appimagetool-${APPIMAGETOOL_VERSION}-${ARCH}.AppImage"
+    if [ ! -x "$CACHED_TOOL" ]; then
+        mkdir -p "$TOOLS_DIR"
+        if [ -x /tmp/appimagetool.AppImage ]; then
+            cp /tmp/appimagetool.AppImage "$CACHED_TOOL"
+        else
+            if ! command -v curl >/dev/null 2>&1; then
+                echo "Error: appimagetool not found and curl is unavailable to fetch it." >&2
+                exit 1
+            fi
+            curl -fsSL -o "$CACHED_TOOL" \
+                "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${ARCH}.AppImage"
+        fi
+        chmod +x "$CACHED_TOOL"
+    fi
+    printf '%s  %s\n' "$APPIMAGETOOL_SHA256" "$CACHED_TOOL" | sha256sum -c -
+    APPIMAGETOOL_BIN="$CACHED_TOOL"
+fi
+
+VERSION="$(python3 -c 'import thunar_action_hub; print(thunar_action_hub.__version__)')"
+BUILD_ROOT="$ROOT_DIR/build/appimage"
+APPDIR="$BUILD_ROOT/ThunarActionHub.AppDir"
+DIST_DIR="$ROOT_DIR/dist"
+OUTPUT_APPIMAGE="$DIST_DIR/Thunar_Action_Hub-${VERSION}-${ARCH}.AppImage"
+
+rm -rf "$BUILD_ROOT" "$DIST_DIR/thunar-action-hub"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps" "$DIST_DIR"
+
+python3 -m PyInstaller \
+    --noconfirm \
+    --clean \
+    --onedir \
+    --name thunar-action-hub \
+    --paths "$ROOT_DIR/src" \
+    --collect-submodules thunar_action_hub \
+    --collect-data thunar_action_hub \
+    --copy-metadata thunar-action-hub \
+    --distpath "$BUILD_ROOT/pyinstaller-dist" \
+    --workpath "$BUILD_ROOT/pyinstaller-work" \
+    --specpath "$BUILD_ROOT" \
+    "$ROOT_DIR/src/thunar_action_hub/__main__.py"
+
+cp -a "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub/." "$APPDIR/usr/bin/"
+
+shopt -s nullglob
+for lib_dir in /usr/lib/*-linux-gnu /usr/lib64 /usr/lib; do
+    [ -d "$lib_dir" ] || continue
+    for xkb_lib in "$lib_dir"/libxkbcommon*.so*; do
+        cp -aL "$xkb_lib" "$APPDIR/usr/lib/"
+    done
+done
+shopt -u nullglob
+
+cat << 'APPRUN' > "$APPDIR/AppRun"
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+export GIO_MODULE_DIR=""
+export GIO_EXTRA_MODULES=""
+export QT_IM_MODULE="${QT_IM_MODULE:-compose}"
+export XMODIFIERS="${XMODIFIERS:-@im=none}"
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"
+exec "$HERE/usr/bin/thunar-action-hub" "$@"
+APPRUN
+chmod +x "$APPDIR/AppRun"
+
+cat << 'DESKTOP' > "$APPDIR/thunar-action-hub.desktop"
+[Desktop Entry]
+Type=Application
+Name=Thunar Action Hub
+Comment=Manage, audit, and sync Thunar custom actions (uca.xml)
+Exec=thunar-action-hub
+Icon=thunar-action-hub
+Categories=Utility;System;
+Terminal=false
+DESKTOP
+cp "$APPDIR/thunar-action-hub.desktop" "$APPDIR/usr/share/applications/thunar-action-hub.desktop"
+
+resolve_repo_icon() {
+    local name="$1"
+    for cand in \
+        "$ROOT_DIR/src/thunar_action_hub/resources/$name" \
+        "$ROOT_DIR/src/thunar_action_hub/resources/icons/$name" \
+        "$ROOT_DIR/assets/$name"; do
+        if [ -f "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ICON_LARGE="$(resolve_repo_icon "icon-large.svg" || printf '%s\n' "$ROOT_DIR/assets/thunar-action-hub.svg")"
+ICON_SMALL="$(resolve_repo_icon "icon-small.svg" || printf '%s\n' "$ICON_LARGE")"
+
+if [ "$ICON_LARGE" != "$ROOT_DIR/assets/thunar-action-hub.svg" ] && [ -f "$ICON_LARGE" ]; then
+    cp "$ICON_LARGE" "$ROOT_DIR/assets/thunar-action-hub.svg"
+fi
+
+cp "$ICON_LARGE" "$APPDIR/thunar-action-hub.svg"
+cp "$ICON_LARGE" "$APPDIR/.DirIcon"
+cp "$ICON_LARGE" "$APPDIR/usr/share/icons/hicolor/scalable/apps/thunar-action-hub.svg"
+
+mkdir -p \
+    "$APPDIR/usr/share/icons/hicolor/16x16/apps" \
+    "$APPDIR/usr/share/icons/hicolor/32x32/apps" \
+    "$APPDIR/usr/share/icons/hicolor/128x128/apps" \
+    "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+
+QT_QPA_PLATFORM=offscreen python3 - "$ICON_SMALL" "$ICON_LARGE" "$APPDIR/usr/share/icons/hicolor" << 'ICON_PY'
+import sys
+from pathlib import Path
+from PyQt6.QtGui import QGuiApplication, QIcon
+
+small_svg, large_svg, hicolor_dir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+app = QGuiApplication([])
+small_icon = QIcon(small_svg)
+large_icon = QIcon(large_svg)
+if small_icon.isNull():
+    raise SystemExit(f"Invalid SVG: {small_svg}")
+if large_icon.isNull():
+    raise SystemExit(f"Invalid SVG: {large_svg}")
+
+for size, icon in (
+    (16, small_icon),
+    (32, small_icon),
+    (128, large_icon),
+    (256, large_icon),
+):
+    out_path = hicolor_dir / f"{size}x{size}" / "apps" / "thunar-action-hub.png"
+    pixmap = icon.pixmap(size, size)
+    if pixmap.isNull() or not pixmap.save(str(out_path), "PNG"):
+        raise SystemExit(f"Failed to save rendered icon: {out_path}")
+ICON_PY
+
+ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL_BIN" "$APPDIR" "$OUTPUT_APPIMAGE"
+chmod +x "$OUTPUT_APPIMAGE"
+
+SMOKE_TMP="$(mktemp -d)"
+trap 'rm -rf "$SMOKE_TMP"' EXIT
+mkdir -p "$SMOKE_TMP/home" "$SMOKE_TMP/config" "$SMOKE_TMP/data"
+
+APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen "$OUTPUT_APPIMAGE" --version
+APPIMAGE_EXTRACT_AND_RUN=1 \
+    QT_QPA_PLATFORM=offscreen \
+    HOME="$SMOKE_TMP/home" \
+    XDG_CONFIG_HOME="$SMOKE_TMP/config" \
+    XDG_DATA_HOME="$SMOKE_TMP/data" \
+    "$OUTPUT_APPIMAGE" --check
+
+echo "Built and verified AppImage: $OUTPUT_APPIMAGE"

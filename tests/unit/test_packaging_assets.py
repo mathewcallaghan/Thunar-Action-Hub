@@ -1,0 +1,63 @@
+import os
+import subprocess
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
+    audit_script = REPO_ROOT / "scripts" / "audit.sh"
+    build_script = REPO_ROOT / "scripts" / "build_appimage.sh"
+    icon_svg = REPO_ROOT / "assets" / "thunar-action-hub.svg"
+    ci_yml = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    release_yml = REPO_ROOT / ".github" / "workflows" / "release.yml"
+
+    for path in (audit_script, build_script, icon_svg, ci_yml, release_yml):
+        assert path.exists(), f"Missing expected packaging file: {path}"
+
+    assert os.access(audit_script, os.X_OK)
+    assert os.access(build_script, os.X_OK)
+
+    for script in (audit_script, build_script):
+        res = subprocess.run(
+            ["bash", "-n", str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+
+    audit_text = audit_script.read_text(encoding="utf-8")
+    assert "--cov-fail-under=85" in audit_text
+
+    build_text = build_script.read_text(encoding="utf-8")
+    assert "APPIMAGE_EXTRACT_AND_RUN=1" in build_text
+    assert "--collect-data thunar_action_hub" in build_text
+    assert "--copy-metadata thunar-action-hub" in build_text
+    assert "sha256sum -c -" in build_text
+    assert "continuous" not in build_text
+    assert 'export GIO_MODULE_DIR=""' in build_text
+    assert 'export GIO_EXTRA_MODULES=""' in build_text
+    assert 'export QT_IM_MODULE="${QT_IM_MODULE:-compose}"' in build_text
+    assert 'export XMODIFIERS="${XMODIFIERS:-@im=none}"' in build_text
+    assert (
+        'export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"'
+        in build_text
+    )
+    assert "libxkbcommon*.so*" in build_text
+    assert 'exec "$HERE/usr/bin/thunar-action-hub" "$@"' in build_text
+    assert "icon-small.svg" in build_text
+    assert "icon-large.svg" in build_text
+    assert "--version" in build_text
+    assert "--check" in build_text
+
+    ci_text = ci_yml.read_text(encoding="utf-8")
+    assert "./scripts/audit.sh" in ci_text
+
+    release_text = release_yml.read_text(encoding="utf-8")
+    assert "ubuntu-22.04" in release_text
+    assert "continuous" not in release_text
+    assert "sha256sum -c -" in release_text
+    assert "SHA256SUMS.txt" in release_text
+    assert "./scripts/build_appimage.sh" in release_text
+    assert "APPIMAGETOOL=" in release_text
