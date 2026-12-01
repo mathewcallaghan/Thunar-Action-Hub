@@ -41,7 +41,13 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     assert 'export QT_IM_MODULE="${QT_IM_MODULE:-compose}"' in build_text
     assert 'export XMODIFIERS="${XMODIFIERS:-@im=none}"' in build_text
     assert (
-        'export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"'
+        'export LD_LIBRARY_PATH="${HERE}/usr/bin/_internal:${HERE}/usr/lib:'
+        '${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"'
+        in build_text
+    )
+    assert 'export QT_XKB_CONFIG_ROOT="${QT_XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"' in build_text
+    assert (
+        'export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"'
         in build_text
     )
     assert "libxkbcommon*.so*" in build_text

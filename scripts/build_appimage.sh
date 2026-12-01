@@ -87,11 +87,13 @@ cat << 'APPRUN' > "$APPDIR/AppRun"
 #!/usr/bin/env bash
 set -euo pipefail
 HERE="$(dirname "$(readlink -f "$0")")"
-export GIO_MODULE_DIR=""
-export GIO_EXTRA_MODULES=""
+export LD_LIBRARY_PATH="${HERE}/usr/bin/_internal:${HERE}/usr/lib:${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export QT_XKB_CONFIG_ROOT="${QT_XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"
+export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export QT_IM_MODULE="${QT_IM_MODULE:-compose}"
 export XMODIFIERS="${XMODIFIERS:-@im=none}"
-export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"
+export GIO_MODULE_DIR=""
+export GIO_EXTRA_MODULES=""
 exec "$HERE/usr/bin/thunar-action-hub" "$@"
 APPRUN
 chmod +x "$APPDIR/AppRun"
