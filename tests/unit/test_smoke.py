@@ -1,33 +1,26 @@
 import importlib
-import importlib.metadata
+import re
 import tomllib
 from pathlib import Path
 
-import pytest
 from PyQt6.QtWidgets import QApplication
 
 import thunar_action_hub
 
 
-def test_package_imports_with_version(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_package_imports_with_version() -> None:
     assert isinstance(thunar_action_hub.__version__, str)
-    assert thunar_action_hub.__version__ != ""
-
-    def _missing(_name: str) -> str:
-        raise importlib.metadata.PackageNotFoundError("thunar-action-hub")
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:[-.+].+)?", thunar_action_hub.__version__)
 
     pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
-    expected_version = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
-        "version"
-    ]
-    monkeypatch.setattr(importlib.metadata, "version", _missing)
-    reloaded = importlib.reload(thunar_action_hub)
-    assert reloaded.__version__ == expected_version, (
-        f"Version mismatch between __init__.py ({reloaded.__version__!r}) "
-        f"and pyproject.toml ({expected_version!r})"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    assert "version" in data["project"]["dynamic"]
+    assert data["tool"]["setuptools"]["dynamic"]["version"]["attr"] == (
+        "thunar_action_hub.__version__"
     )
-    monkeypatch.undo()
-    importlib.reload(thunar_action_hub)
+
+    reloaded = importlib.reload(thunar_action_hub)
+    assert reloaded.__version__ == thunar_action_hub.__version__
 
 
 def test_qapp_initializes_headlessly(qapp: QApplication) -> None:

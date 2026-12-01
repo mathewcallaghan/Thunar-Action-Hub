@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "thunar-action-hub"
-version = "0.1.9"
+dynamic = ["version"]
 description = "Manager, auditor, and sync hub for Thunar custom actions (uca.xml)"
 requires-python = ">=3.11"
 dependencies = [
@@ -25,6 +25,9 @@ dev = [
 build = [
     "pyinstaller>=6.0",
 ]
+
+[tool.setuptools.dynamic]
+version = {attr = "thunar_action_hub.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
