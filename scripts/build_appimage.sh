@@ -105,6 +105,7 @@ export TAH_ORIG_LD_LIBRARY_PATH="${TAH_ORIG_LD_LIBRARY_PATH:-${LD_LIBRARY_PATH:-
 export PATH="${HERE}/usr/bin:${PATH}"
 export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/bin/_internal:${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+export QT_NO_XDG_DESKTOP_PORTAL=1
 export QT_IM_MODULE="${QT_IM_MODULE:-compose}"
 export XMODIFIERS="${XMODIFIERS:-@im=none}"
 export GIO_MODULE_DIR=""

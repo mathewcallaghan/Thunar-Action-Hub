@@ -7,7 +7,7 @@ import pytest
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from thunar_action_hub import __version__
-from thunar_action_hub.__main__ import global_exception_hook, main
+from thunar_action_hub.__main__ import global_exception_hook, launch_gui, main
 from thunar_action_hub.core.disabled_store import DisabledActionStore
 from thunar_action_hub.core.models import Action
 from thunar_action_hub.core.uca_parser import UcaParser
@@ -152,3 +152,48 @@ def test_global_exception_hook_logs_crash_and_shows_dialog(
     global_exception_hook(ValueError, ValueError("disk ro"), None)
     assert len(dialogs) == 2
     assert "ValueError: disk ro" in dialogs[1][2]
+
+
+def test_launch_gui_configures_linux_env_and_display_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, object]] = []
+
+    class _FakeApp:
+        def __init__(self, argv: list[str]) -> None:
+            calls.append(("init", list(argv)))
+
+        def setApplicationName(self, name: str) -> None:
+            calls.append(("app_name", name))
+
+        def setApplicationDisplayName(self, name: str) -> None:
+            calls.append(("display_name", name))
+
+        def setDesktopFileName(self, name: str) -> None:
+            raise AssertionError(f"Unexpected setDesktopFileName({name!r})")
+
+        def setWindowIcon(self, _icon: object) -> None:
+            calls.append(("icon", True))
+
+        def exec(self) -> int:
+            calls.append(("exec", 0))
+            return 0
+
+    class _FakeWindow:
+        def show(self) -> None:
+            calls.append(("show", True))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    monkeypatch.delenv("QT_NO_XDG_DESKTOP_PORTAL", raising=False)
+    monkeypatch.setattr("PyQt6.QtWidgets.QApplication", _FakeApp)
+    monkeypatch.setattr("thunar_action_hub.ui.theme.configure_icon_theme", lambda: "hicolor")
+    monkeypatch.setattr("thunar_action_hub.ui.theme.get_app_icon", lambda: object())
+    monkeypatch.setattr("thunar_action_hub.ui.views.main_window.MainWindow", _FakeWindow)
+
+    assert launch_gui() == 0
+    assert os.environ["QT_QPA_PLATFORM"] == "xcb"
+    assert os.environ["QT_NO_XDG_DESKTOP_PORTAL"] == "1"
+    assert ("app_name", "Thunar Action Hub") in calls
+    assert ("display_name", "Thunar Action Hub") in calls
+    assert ("show", True) in calls

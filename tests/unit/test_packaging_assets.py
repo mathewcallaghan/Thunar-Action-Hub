@@ -52,6 +52,7 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
         in build_text
     )
     assert 'export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"' in build_text
+    assert "export QT_NO_XDG_DESKTOP_PORTAL=1" in build_text
     assert "libxkbcommon*.so*" in build_text
     assert 'exec "$HERE/usr/bin/thunar-action-hub" "$@"' in build_text
     assert "icon-small.svg" in build_text

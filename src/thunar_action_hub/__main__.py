@@ -1,4 +1,5 @@
 import argparse
+import os
 import sys
 import traceback
 from collections.abc import Sequence
@@ -142,6 +143,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def launch_gui() -> int:
+    if sys.platform.startswith("linux"):
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+        os.environ.setdefault("QT_NO_XDG_DESKTOP_PORTAL", "1")
+
     from PyQt6.QtWidgets import QApplication
 
     from thunar_action_hub.ui.theme import configure_icon_theme, get_app_icon
@@ -149,7 +154,7 @@ def launch_gui() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("Thunar Action Hub")
-    app.setDesktopFileName("thunar-action-hub")
+    app.setApplicationDisplayName("Thunar Action Hub")
     configure_icon_theme()
     app.setWindowIcon(get_app_icon())
     window = MainWindow()
