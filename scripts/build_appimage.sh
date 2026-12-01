@@ -61,12 +61,11 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/applications" "$
 python3 -m PyInstaller \
     --noconfirm \
     --clean \
-    --onedir \
+    --windowed \
     --name thunar-action-hub \
     --paths "$ROOT_DIR/src" \
     --collect-submodules thunar_action_hub \
     --collect-data thunar_action_hub \
-    --collect-binaries PyQt6 \
     --copy-metadata thunar-action-hub \
     --distpath "$BUILD_ROOT/pyinstaller-dist" \
     --workpath "$BUILD_ROOT/pyinstaller-work" \
@@ -75,17 +74,37 @@ python3 -m PyInstaller \
 
 cp -a "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub/." "$APPDIR/usr/bin/"
 
-# Copy PyInstaller's matching PyQt6 xkb libraries into usr/lib
-find "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub" -name "libxkbcommon*.so*" -exec cp -aL {} "$APPDIR/usr/lib/" \;
+XKB_SEARCH_DIRS=("/usr/lib/${ARCH}-linux-gnu")
+if command -v gcc >/dev/null 2>&1; then
+    MULTIARCH_TRIPLET="$(gcc -print-multiarch 2>/dev/null || true)"
+    if [ -n "${MULTIARCH_TRIPLET}" ] && [ "${MULTIARCH_TRIPLET}" != "${ARCH}-linux-gnu" ]; then
+        XKB_SEARCH_DIRS+=("/usr/lib/${MULTIARCH_TRIPLET}")
+    fi
+fi
+XKB_SEARCH_DIRS+=("/usr/lib64" "/usr/lib")
+
+for lib_dir in "${XKB_SEARCH_DIRS[@]}"; do
+    [ -d "${lib_dir}" ] || continue
+    found_xkb=false
+    for xkb_lib in "${lib_dir}"/libxkbcommon*.so*; do
+        if [ -f "${xkb_lib}" ]; then
+            cp -aL "${xkb_lib}" "$APPDIR/usr/lib/" 2>/dev/null || true
+            found_xkb=true
+        fi
+    done
+    if [ "${found_xkb}" = "true" ]; then
+        break
+    fi
+done
 
 cat << 'APPRUN' > "$APPDIR/AppRun"
-#!/usr/bin/env bash
-set -euo pipefail
-HERE="$(dirname "$(readlink -f "$0")")"
+#!/bin/sh
+SELF=$(readlink -f "$0")
+HERE=${SELF%/*}
+export TAH_ORIG_LD_LIBRARY_PATH="${TAH_ORIG_LD_LIBRARY_PATH:-${LD_LIBRARY_PATH:-}}"
+export PATH="${HERE}/usr/bin:${PATH}"
 export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/bin/_internal:${HERE}/usr/bin${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-export QT_XKB_CONFIG_ROOT="${QT_XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"
-export XKB_CONFIG_ROOT="${XKB_CONFIG_ROOT:-/usr/share/X11/xkb}"
-export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 export QT_IM_MODULE="${QT_IM_MODULE:-compose}"
 export XMODIFIERS="${XMODIFIERS:-@im=none}"
 export GIO_MODULE_DIR=""
