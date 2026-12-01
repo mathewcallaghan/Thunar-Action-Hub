@@ -70,7 +70,7 @@ In an era of cloud AI models and probabilistic agents, **Thunar Action Hub** foc
 | **Primary Development Platform** | Xubuntu 26.04 LTS (Xfce 4.18+ / GTK3 & Qt6) |
 | **Verified Test Platforms** | Xubuntu 26.10 (Native Python & Standalone AppImage) |
 | **File Manager** | Thunar File Manager (`thunar >= 4.18`) |
-| **Python Runtime** | Python 3.10 or higher |
+| **Python Runtime** | Python 3.11 or higher |
 | **GUI Framework** | PyQt6 (`PyQt6-Qt6`, `PyQt6-svg`) |
 
 ## 👩‍💻️ Getting Started
@@ -78,7 +78,7 @@ In an era of cloud AI models and probabilistic agents, **Thunar Action Hub** foc
 ### Prerequisites
 
 Ensure the following system packages are installed on your Linux distribution:
-* Python 3.10+ and `venv` module
+* Python 3.11+ and `venv` module
 * Thunar File Manager (`thunar >= 4.18`)
 * Qt6 SVG libraries (`libqt6svg6` or equivalent)
 
@@ -118,9 +118,9 @@ thunar-action-hub/
 │       ├── storage/              # Backup service, asset deployer, package bundler
 │       ├── ui/                   # PyQt6 user interface components
 │       │   ├── models/           # ActionTableModel (Qt model-view layer)
-│       │   └── views/            # MainWindow, ActionEditorDialog, tabs, dependency panel
+│       │   ├── views/            # MainWindow, ActionEditorDialog, tabs, dependency panel
+│       │   └── theme.py          # Qt stylesheet building and icon resolution
 │       ├── config.py             # Path management and system fallback candidate resolution
-│       ├── theme.py              # Qt stylesheet building and icon resolution
 │       └── __main__.py           # Application entry point
 ├── tests/
 │   ├── integration/              # End-to-end backup, deployment, and transfer tests

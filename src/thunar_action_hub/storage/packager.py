@@ -2,8 +2,8 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
-import shlex
 import tarfile
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -12,11 +12,32 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from thunar_action_hub.config import get_custom_icons_dir, get_managed_scripts_dir
-from thunar_action_hub.core.auditor import DependencyAuditor, _is_explicit_path
+from thunar_action_hub.config import (
+    expand_user_path_token,
+    get_custom_icons_dir,
+    get_managed_scripts_dir,
+)
+from thunar_action_hub.core.auditor import (
+    _CASE_TERMINATORS,
+    _ENV_ASSIGN_RE,
+    _FILE_UTILITY_COMMANDS,
+    _REDIR_OPERATOR_ONLY_RE,
+    _REDIR_TOKEN_RE,
+    _SEPARATORS,
+    _SHELL_PREFIX_KEYWORDS,
+    DependencyAuditor,
+    _is_explicit_path,
+    _tokenize_shell,
+    extract_command_targets,
+)
 from thunar_action_hub.core.disabled_store import SCHEMA_VERSION as DISABLED_SCHEMA_VERSION
 from thunar_action_hub.core.disabled_store import split_actions
-from thunar_action_hub.core.models import Action, ActionBundle, DisabledActionRecord
+from thunar_action_hub.core.models import (
+    Action,
+    ActionBundle,
+    DisabledActionRecord,
+    generate_unique_id,
+)
 from thunar_action_hub.core.uca_parser import UcaParseError, UcaParser
 
 MANIFEST_SCHEMA_VERSION = 1
@@ -106,16 +127,6 @@ def _normalize_home_in_text(text: str, home_dir: Path) -> str:
     return pattern.sub("$HOME", text)
 
 
-def _expand_home_token(raw_token: str, home_dir: Path) -> Path:
-    if raw_token.startswith("~/"):
-        return home_dir / raw_token[2:]
-    if raw_token.startswith("$HOME/"):
-        return home_dir / raw_token[6:]
-    if raw_token.startswith("${HOME}/"):
-        return home_dir / raw_token[8:]
-    return Path(os.path.expandvars(raw_token)).expanduser()
-
-
 def _find_managed_scripts_for_action(
     action: Action,
     *,
@@ -130,26 +141,53 @@ def _find_managed_scripts_for_action(
     seen: set[Path] = set()
 
     def _maybe_add(candidate: Path) -> None:
-        resolved = candidate.resolve(strict=False)
-        if (
-            resolved not in seen
-            and resolved.is_relative_to(managed_root)
-            and resolved.is_file()
-        ):
-            seen.add(resolved)
-            found.append(resolved)
+        try:
+            resolved = candidate.resolve(strict=False)
+            if (
+                resolved not in seen
+                and resolved.is_relative_to(managed_root)
+                and resolved.is_file()
+            ):
+                seen.add(resolved)
+                found.append(resolved)
+        except OSError as exc:
+            raise PackageError(f"Failed to inspect script '{candidate}': {exc}") from exc
 
     for path_str in audit_status.resolved_scripts:
         _maybe_add(Path(path_str))
 
+    for target in extract_command_targets(action.command):
+        if _is_explicit_path(target):
+            _maybe_add(expand_user_path_token(target, home_dir))
+        elif ".." not in Path(target).parts and "\\" not in target:
+            _maybe_add(managed_root / target)
+
+    at_command_pos = True
+    current_head: str | None = None
     for raw_tok in _tokenize_command_for_scripts(action.command):
+        if raw_tok in _SEPARATORS:
+            at_command_pos = True
+            current_head = None
+            continue
         cleaned_tok = _strip_command_placeholders(raw_tok).strip()
         if not cleaned_tok or cleaned_tok.startswith("-"):
             continue
+        if at_command_pos and (
+            _ENV_ASSIGN_RE.match(cleaned_tok) or cleaned_tok in _SHELL_PREFIX_KEYWORDS
+        ):
+            continue
+        if at_command_pos:
+            current_head = (
+                Path(cleaned_tok).name if _is_explicit_path(cleaned_tok) else cleaned_tok
+            )
         if _is_explicit_path(cleaned_tok):
-            _maybe_add(_expand_home_token(cleaned_tok, home_dir))
-        else:
-            _maybe_add(managed_root / cleaned_tok)
+            if at_command_pos or current_head not in _FILE_UTILITY_COMMANDS:
+                _maybe_add(expand_user_path_token(cleaned_tok, home_dir))
+            at_command_pos = False
+        elif at_command_pos:
+            if ".." not in Path(cleaned_tok).parts and "\\" not in cleaned_tok:
+                _maybe_add(managed_root / cleaned_tok)
+            at_command_pos = False
 
     return found
 
@@ -159,11 +197,28 @@ def _tokenize_command_for_scripts(command: str) -> list[str]:
     if not stripped:
         return []
     try:
-        lexer = shlex.shlex(stripped, posix=True, punctuation_chars=";|&")
-        lexer.whitespace_split = True
-        return list(lexer)
+        raw_tokens = _tokenize_shell(stripped)
     except ValueError:
         return [tok.strip("'\"") for tok in stripped.split()]
+
+    cleaned: list[str] = []
+    idx = 0
+    length = len(raw_tokens)
+    while idx < length:
+        tok = raw_tokens[idx]
+        if tok in _SEPARATORS or tok in _CASE_TERMINATORS:
+            cleaned.append(tok)
+            idx += 1
+            continue
+        if _REDIR_TOKEN_RE.match(tok):
+            if _REDIR_OPERATOR_ONLY_RE.match(tok):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        cleaned.append(tok)
+        idx += 1
+    return cleaned
 
 
 def _strip_command_placeholders(token: str) -> str:
@@ -181,25 +236,32 @@ def _looks_like_file_path(value: str) -> bool:
     return "/" in trimmed or trimmed.startswith(("~", "$HOME", "${HOME}"))
 
 
-def _validate_tar_member(member: tarfile.TarInfo, staging_root: Path) -> None:
+def _validate_tar_member(member: tarfile.TarInfo) -> None:
     name = member.name
     if not name or "\x00" in name or "\\" in name:
         raise PackageError(f"Unsafe archive member name: {name!r}")
-    if name.startswith("/") or ":" in PurePosixPath(name).parts[0]:
-        raise PackageError(f"Absolute or drive-prefixed archive path rejected: {name!r}")
+    if (
+        name == "."
+        or name.startswith("./")
+        or any(part in {"", ".", ".."} for part in name.rstrip("/").split("/"))
+    ):
+        raise PackageError(f"Unsafe or non-canonical archive member path rejected: {name!r}")
     posix_path = PurePosixPath(name)
+    if not posix_path.parts:
+        raise PackageError(f"Empty or root-relative archive member rejected: {name!r}")
+    if name.startswith("/") or ":" in posix_path.parts[0]:
+        raise PackageError(f"Absolute or drive-prefixed archive path rejected: {name!r}")
     if any(part == ".." for part in posix_path.parts):
         raise PackageError(f"Path traversal archive member rejected: {name!r}")
+    normalized = posixpath.normpath(name)
+    if normalized in {"", ".", ".."} or normalized.startswith(("../", "/")):
+        raise PackageError(f"Archive member escapes archive root: {name!r}")
     if member.issym() or member.islnk() or member.isfifo() or member.ischr() or member.isdev():
         raise PackageError(f"Unsupported special/link archive member rejected: {name!r}")
     if not (member.isreg() or member.isdir()):
         raise PackageError(f"Unsupported archive member type for {name!r}")
     if member.size < 0 or member.size > MAX_SINGLE_FILE_BYTES:
         raise PackageError(f"Archive member '{name}' exceeds size bounds ({member.size} bytes)")
-
-    resolved = (staging_root / name).resolve(strict=False)
-    if not resolved.is_relative_to(staging_root.resolve()):
-        raise PackageError(f"Archive member escapes staging directory: {name!r}")
 
 
 def _validate_destination_path(
@@ -249,6 +311,8 @@ def _parse_manifest_scripts(
         scripts_dir if scripts_dir is not None else get_managed_scripts_dir()
     )
     entries: list[BundledScriptEntry] = []
+    seen_archive_paths: set[str] = set()
+    seen_rel_paths: set[str] = set()
     for item in raw_scripts:
         if not isinstance(item, Mapping):
             raise PackageError("Invalid script entry in manifest.json")
@@ -270,6 +334,17 @@ def _parse_manifest_scripts(
             and digest
         ):
             raise PackageError("Incomplete script metadata in manifest.json")
+        if archive_path in seen_archive_paths:
+            raise PackageError(f"Duplicate script archive_path in manifest.json: {archive_path!r}")
+        seen_archive_paths.add(archive_path)
+
+        norm_rel = PurePosixPath(rel_path).as_posix()
+        if norm_rel in seen_rel_paths:
+            raise PackageError(
+                f"Duplicate script destination rel_path in manifest.json: {rel_path!r}"
+            )
+        seen_rel_paths.add(norm_rel)
+
         _validate_destination_path(
             rel_path,
             resolved_scripts_dir,
@@ -299,6 +374,7 @@ def _parse_manifest_icons(
         raise PackageError("Invalid 'icons' field in manifest.json")
     resolved_icons_dir = icons_dir if icons_dir is not None else get_custom_icons_dir()
     entries: list[BundledIconEntry] = []
+    seen_filenames: dict[str, str] = {}
     for item in raw_icons:
         if not isinstance(item, Mapping):
             raise PackageError("Invalid icon entry in manifest.json")
@@ -317,6 +393,10 @@ def _parse_manifest_icons(
             and digest
         ):
             raise PackageError("Incomplete icon metadata in manifest.json")
+        if filename in seen_filenames and seen_filenames[filename] != archive_path:
+            raise PackageError(f"Conflicting icon filename in manifest.json: {filename!r}")
+        seen_filenames[filename] = archive_path
+
         _validate_destination_path(
             filename,
             resolved_icons_dir,
@@ -401,7 +481,12 @@ class ActionPackager:
                 portable_path = _normalize_home_in_text(str(expanded), home)
                 if archive_path not in seen_script_archive:
                     seen_script_archive.add(archive_path)
-                    payload = expanded.read_bytes()
+                    try:
+                        payload = expanded.read_bytes()
+                    except OSError as exc:
+                        raise PackageError(
+                            f"Failed to read script '{expanded}': {exc}"
+                        ) from exc
                     script_files[archive_path] = payload
                     script_entries.append(
                         BundledScriptEntry(
@@ -415,10 +500,21 @@ class ActionPackager:
 
             portable_icon = _normalize_home_in_text(action.icon, home)
             if _looks_like_file_path(action.icon):
-                icon_candidate = _expand_home_token(action.icon, home)
-                if icon_candidate.exists() and icon_candidate.is_file():
+                icon_candidate = expand_user_path_token(action.icon, home)
+                try:
+                    icon_is_file = icon_candidate.exists() and icon_candidate.is_file()
+                except OSError as exc:
+                    raise PackageError(
+                        f"Failed to inspect icon '{icon_candidate}': {exc}"
+                    ) from exc
+                if icon_is_file:
                     if portable_icon not in seen_icon_orig:
-                        icon_payload = icon_candidate.read_bytes()
+                        try:
+                            icon_payload = icon_candidate.read_bytes()
+                        except OSError as exc:
+                            raise PackageError(
+                                f"Failed to read icon '{icon_candidate}': {exc}"
+                            ) from exc
                         icon_digest = sha256_bytes(icon_payload)
                         base_name = icon_candidate.name
                         archive_path = f"icons/{base_name}"
@@ -429,14 +525,15 @@ class ActionPackager:
                         ):
                             archive_path = f"icons/{suffix_idx}_{base_name}"
                             suffix_idx += 1
-                        used_icon_archive_paths.add(archive_path)
-                        icon_files[archive_path] = icon_payload
+                        if archive_path not in used_icon_archive_paths:
+                            used_icon_archive_paths.add(archive_path)
+                            icon_files[archive_path] = icon_payload
                         seen_icon_orig[portable_icon] = archive_path
                         icon_entries.append(
                             BundledIconEntry(
                                 archive_path=archive_path,
                                 portable_original=portable_icon,
-                                filename=base_name,
+                                filename=PurePosixPath(archive_path).name,
                                 sha256=icon_digest,
                             )
                         )
@@ -535,9 +632,9 @@ class ActionPackager:
         script_files: Mapping[str, bytes],
         icon_files: Mapping[str, bytes],
     ) -> None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Path | None = None
         try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(
                 dir=output_path.parent,
                 prefix=f".tmp_{output_path.name}_",
@@ -558,7 +655,7 @@ class ActionPackager:
                         self._add_bytes_to_tar(tar, archive_name, payload, mode=0o644)
                 raw_file.flush()
                 os.fsync(raw_file.fileno())
-            os.chmod(tmp_path, 0o644)
+            os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, output_path)
             tmp_path = None
         except OSError as exc:
@@ -586,37 +683,39 @@ class ActionPackager:
 
         extracted_files: dict[str, bytes] = {}
         try:
-            with tempfile.TemporaryDirectory(prefix="uca_hub_stage_") as tmp_dir:
-                staging_root = Path(tmp_dir)
-                total_size = 0
-                with tarfile.open(archive_path, "r:gz") as tar:
-                    members = tar.getmembers()
-                    if len(members) > MAX_ARCHIVE_MEMBERS:
+            total_size = 0
+            seen_members: set[str] = set()
+            with tarfile.open(archive_path, "r:gz") as tar:
+                for member_count, member in enumerate(tar, start=1):
+                    if member_count > MAX_ARCHIVE_MEMBERS:
                         raise PackageError(
-                            f"Archive exceeds maximum member limit ({len(members)})"
+                            "Archive exceeds maximum member limit "
+                            f"(>{MAX_ARCHIVE_MEMBERS})"
                         )
-                    for member in members:
-                        _validate_tar_member(member, staging_root)
-                        if member.isdir():
-                            continue
-                        total_size += member.size
-                        if total_size > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                            raise PackageError(
-                                "Archive exceeds maximum uncompressed size limit"
-                            )
-                        source = tar.extractfile(member)
-                        if source is None:
-                            raise PackageError(f"Unable to read archive member '{member.name}'")
-                        with source:
-                            data = source.read(MAX_SINGLE_FILE_BYTES + 1)
-                        if len(data) > MAX_SINGLE_FILE_BYTES or len(data) != member.size:
-                            raise PackageError(
-                                f"Archive member '{member.name}' size mismatch"
-                            )
-                        target = staging_root / member.name
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(data)
-                        extracted_files[member.name] = data
+                    _validate_tar_member(member)
+                    canonical_name = member.name.rstrip("/")
+                    if canonical_name in seen_members:
+                        raise PackageError(
+                            f"Duplicate archive member rejected: {member.name!r}"
+                        )
+                    seen_members.add(canonical_name)
+                    if member.isdir():
+                        continue
+                    total_size += member.size
+                    if total_size > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                        raise PackageError(
+                            "Archive exceeds maximum uncompressed size limit"
+                        )
+                    source = tar.extractfile(member)
+                    if source is None:
+                        raise PackageError(f"Unable to read archive member '{member.name}'")
+                    with source:
+                        data = source.read(MAX_SINGLE_FILE_BYTES + 1)
+                    if len(data) > MAX_SINGLE_FILE_BYTES or len(data) != member.size:
+                        raise PackageError(
+                            f"Archive member '{member.name}' size mismatch"
+                        )
+                    extracted_files[member.name] = data
         except PackageError:
             raise
         except (tarfile.TarError, OSError, EOFError) as exc:
@@ -655,6 +754,12 @@ class ActionPackager:
             actual_digest = sha256_bytes(payload)
             if actual_digest != expected_digest:
                 raise PackageError(f"Checksum mismatch for '{rel_path}'")
+
+        for extracted_name in extracted_files:
+            if extracted_name != "manifest.json" and extracted_name not in checksums:
+                raise PackageError(
+                    f"Archive contains unchecksummed or unexpected member: {extracted_name!r}"
+                )
 
         xml_bytes = extracted_files.get("actions.xml")
         if xml_bytes is None or "actions.xml" not in checksums:
@@ -719,13 +824,32 @@ class ActionPackager:
             else []
         )
 
+        seen_uids: set[str] = set()
+        deduped_actions: list[Action] = []
+        for act in actions:
+            if act.unique_id in seen_uids:
+                deduped_actions.append(replace(act, unique_id=generate_unique_id()))
+            else:
+                seen_uids.add(act.unique_id)
+                deduped_actions.append(act)
+
+        deduped_disabled: list[DisabledActionRecord] = []
+        for rec in disabled_records:
+            if rec.action.unique_id in seen_uids:
+                deduped_disabled.append(
+                    replace(rec, action=replace(rec.action, unique_id=generate_unique_id()))
+                )
+            else:
+                seen_uids.add(rec.action.unique_id)
+                deduped_disabled.append(rec)
+
         created_at = str(manifest_obj.get("created_at", ""))
         bundle = ActionBundle(
             schema_version=MANIFEST_SCHEMA_VERSION,
             created_at=created_at,
             bundle_type=bundle_type,
-            actions=actions,
-            disabled_records=disabled_records,
+            actions=deduped_actions,
+            disabled_records=deduped_disabled,
             scripts={e.archive_path: e.portable_path for e in script_entries},
             icons={e.archive_path: e.portable_original for e in icon_entries},
             checksums=checksums,
@@ -747,7 +871,10 @@ class ActionPackager:
         existing_actions: Sequence[Action],
     ) -> CollisionReport:
         by_id = {action.unique_id: action for action in existing_actions}
-        by_name = {action.name: action for action in existing_actions if action.name}
+        by_name: dict[str, Action] = {}
+        for action in existing_actions:
+            if action.name and action.name not in by_name:
+                by_name[action.name] = action
 
         incoming_all = [
             *loaded.bundle.actions,
@@ -756,7 +883,11 @@ class ActionPackager:
         action_collisions: list[ActionCollision] = []
         for incoming in incoming_all:
             id_match = by_id.get(incoming.unique_id)
-            name_match = by_name.get(incoming.name) if incoming.name else None
+            name_match: Action | None
+            if id_match is not None and id_match.name == incoming.name:
+                name_match = id_match
+            else:
+                name_match = by_name.get(incoming.name) if incoming.name else None
             if id_match is not None or name_match is not None:
                 action_collisions.append(
                     ActionCollision(
@@ -775,21 +906,27 @@ class ActionPackager:
                 allow_subdirs=True,
                 error_cls=PackageError,
             )
-            if target_path.exists() and target_path.is_file():
-                existing_digest = sha256_file(target_path)
-                if existing_digest != entry.sha256:
-                    script_collisions.append(
-                        AssetCollision(
-                            asset_kind="script",
-                            archive_path=entry.archive_path,
-                            target_path=target_path,
-                            existing_sha256=existing_digest,
-                            incoming_sha256=entry.sha256,
-                        )
+            try:
+                is_existing_script = target_path.exists() and target_path.is_file()
+                existing_digest = sha256_file(target_path) if is_existing_script else None
+            except OSError as exc:
+                raise PackageError(
+                    f"Failed to inspect existing script '{target_path}': {exc}"
+                ) from exc
+            if existing_digest is not None and existing_digest != entry.sha256:
+                script_collisions.append(
+                    AssetCollision(
+                        asset_kind="script",
+                        archive_path=entry.archive_path,
+                        target_path=target_path,
+                        existing_sha256=existing_digest,
+                        incoming_sha256=entry.sha256,
                     )
+                )
 
         icons_dir = self.icons_dir
         icon_collisions: list[AssetCollision] = []
+        seen_icon_archives: set[str] = set()
         for icon_entry in loaded.icon_entries:
             target_path = _validate_destination_path(
                 icon_entry.filename,
@@ -797,18 +934,26 @@ class ActionPackager:
                 allow_subdirs=False,
                 error_cls=PackageError,
             )
-            if target_path.exists() and target_path.is_file():
-                existing_digest = sha256_file(target_path)
-                if existing_digest != icon_entry.sha256:
-                    icon_collisions.append(
-                        AssetCollision(
-                            asset_kind="icon",
-                            archive_path=icon_entry.archive_path,
-                            target_path=target_path,
-                            existing_sha256=existing_digest,
-                            incoming_sha256=icon_entry.sha256,
-                        )
+            if icon_entry.archive_path in seen_icon_archives:
+                continue
+            seen_icon_archives.add(icon_entry.archive_path)
+            try:
+                is_existing_icon = target_path.exists() and target_path.is_file()
+                existing_digest = sha256_file(target_path) if is_existing_icon else None
+            except OSError as exc:
+                raise PackageError(
+                    f"Failed to inspect existing icon '{target_path}': {exc}"
+                ) from exc
+            if existing_digest is not None and existing_digest != icon_entry.sha256:
+                icon_collisions.append(
+                    AssetCollision(
+                        asset_kind="icon",
+                        archive_path=icon_entry.archive_path,
+                        target_path=target_path,
+                        existing_sha256=existing_digest,
+                        incoming_sha256=icon_entry.sha256,
                     )
+                )
 
         return CollisionReport(
             action_collisions=action_collisions,

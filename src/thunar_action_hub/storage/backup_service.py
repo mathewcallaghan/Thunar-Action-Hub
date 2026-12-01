@@ -4,6 +4,7 @@ import os
 import re
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -58,9 +59,9 @@ def _hash_file(path: Path) -> str:
 
 
 def _snapshot_file(path: Path) -> FileSnapshot:
-    if not path.exists():
-        return FileSnapshot(exists=False, size=None, sha256=None)
     try:
+        if not path.exists():
+            return FileSnapshot(exists=False, size=None, sha256=None)
         stat_res = path.stat()
         sha256 = _hash_file(path)
     except OSError as exc:
@@ -90,7 +91,7 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o644)
+        os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o600)
         os.replace(tmp_path, resolved)
         tmp_path = None
     except OSError as exc:
@@ -119,6 +120,7 @@ class BackupService:
         self._loaded_snapshot: FileSnapshot | None = None
         self._session_backup_done = False
         self._last_warning: str | None = None
+        self._lock = threading.RLock()
 
     @property
     def uca_path(self) -> Path:
@@ -138,37 +140,45 @@ class BackupService:
 
     @property
     def loaded_snapshot(self) -> FileSnapshot | None:
-        return self._loaded_snapshot
+        with self._lock:
+            return self._loaded_snapshot
 
     @property
     def session_backup_done(self) -> bool:
-        return self._session_backup_done
+        with self._lock:
+            return self._session_backup_done
 
     @property
     def last_warning(self) -> str | None:
-        return self._last_warning
+        with self._lock:
+            return self._last_warning
 
     def load_workspace(self) -> list[Action]:
-        target = self.uca_path
-        snapshot = _snapshot_file(target)
-        parse_target = None if self._explicit_uca_path is None else target
-        enabled = self._parser.parse_file(parse_target)
-        disabled_records = self._disabled_store.load()
-        self._loaded_snapshot = snapshot
-        return merge_actions(enabled, disabled_records)
+        with self._lock:
+            target = self.uca_path
+            snapshot = _snapshot_file(target)
+            parse_target = None if self._explicit_uca_path is None else target
+            enabled = self._parser.parse_file(parse_target)
+            disabled_records = self._disabled_store.load()
+            self._loaded_snapshot = snapshot
+            return merge_actions(enabled, disabled_records)
 
     def has_external_modification(self) -> bool:
+        with self._lock:
+            return self._has_external_modification_unlocked()
+
+    def _has_external_modification_unlocked(self) -> bool:
         baseline = (
             self._loaded_snapshot
             if self._loaded_snapshot is not None
             else FileSnapshot(exists=False, size=None, sha256=None)
         )
         target = self.uca_path
-        if not target.exists():
-            return baseline.exists
-        if not baseline.exists:
-            return True
         try:
+            if not target.exists():
+                return baseline.exists
+            if not baseline.exists:
+                return True
             stat_res = target.stat()
             if baseline.size is not None and stat_res.st_size != baseline.size:
                 return True
@@ -184,16 +194,26 @@ class BackupService:
         force: bool = False,
         trigger_auto_backup: bool = True,
     ) -> None:
+        with self._lock:
+            self._save_workspace_unlocked(
+                actions,
+                force=force,
+                trigger_auto_backup=trigger_auto_backup,
+            )
+
+    def _save_workspace_unlocked(
+        self,
+        actions: Sequence[Action],
+        *,
+        force: bool = False,
+        trigger_auto_backup: bool = True,
+    ) -> None:
         if not force and self.has_external_modification():
             raise ExternalModificationError(
                 f"'{self.uca_path}' was modified externally since last load."
             )
 
-        if trigger_auto_backup:
-            self.maybe_auto_backup(actions)
-        else:
-            self._last_warning = None
-
+        self._last_warning = None
         self._create_local_emergency_backup()
 
         enabled_actions, disabled_records = split_actions(actions)
@@ -201,21 +221,28 @@ class BackupService:
 
         uca_target = self.uca_path
         uca_bak = uca_target.with_name(f"{uca_target.name}.bak")
-        uca_existed = uca_target.exists()
-        if uca_existed:
-            try:
-                _atomic_write_bytes(uca_bak, uca_target.read_bytes())
-            except OSError as exc:
-                raise BackupError(f"Failed to snapshot '{uca_target}': {exc}") from exc
+        try:
+            uca_existed = uca_target.exists()
+            if uca_existed:
+                uca_disk_bytes = uca_target.read_bytes()
+                should_update_bak = (
+                    not uca_bak.exists()
+                    or self._is_valid_uca_xml(uca_disk_bytes)
+                    or not self._is_valid_uca_xml(uca_bak.read_bytes())
+                )
+                if should_update_bak:
+                    _atomic_write_bytes(uca_bak, uca_disk_bytes)
+        except OSError as exc:
+            raise BackupError(f"Failed to snapshot '{uca_target}': {exc}") from exc
 
         disabled_target = self._disabled_store.path
         disabled_bak = disabled_target.with_name(f"{disabled_target.name}.bak")
-        disabled_existed = disabled_target.exists()
-        if disabled_existed:
-            try:
+        try:
+            disabled_existed = disabled_target.exists()
+            if disabled_existed:
                 _atomic_write_bytes(disabled_bak, disabled_target.read_bytes())
-            except OSError as exc:
-                raise BackupError(f"Failed to snapshot '{disabled_target}': {exc}") from exc
+        except OSError as exc:
+            raise BackupError(f"Failed to snapshot '{disabled_target}': {exc}") from exc
 
         try:
             _atomic_write_bytes(uca_target, xml_bytes)
@@ -237,7 +264,20 @@ class BackupService:
                 ) from exc
             raise BackupError(f"Workspace save failed and was rolled back: {exc}") from exc
 
-        self._loaded_snapshot = _snapshot_file(uca_target)
+        self._loaded_snapshot = FileSnapshot(
+            exists=True,
+            size=len(xml_bytes),
+            sha256=hashlib.sha256(xml_bytes).hexdigest(),
+        )
+        if trigger_auto_backup:
+            self.maybe_auto_backup(actions, clear_warning=False)
+
+    def _is_valid_uca_xml(self, raw_bytes: bytes) -> bool:
+        try:
+            self._parser.parse_string(raw_bytes.decode("utf-8"))
+            return True
+        except (UnicodeDecodeError, UcaParseError):
+            return False
 
     @staticmethod
     def _rollback_file(target: Path, bak_path: Path, *, existed: bool) -> None:
@@ -284,27 +324,53 @@ class BackupService:
                 snapshot_path,
                 bundle_type="full_backup",
             )
-            self.prune_cloud_backups(local_dir, LOCAL_EMERGENCY_RETENTION)
+            self.prune_cloud_backups(
+                local_dir, LOCAL_EMERGENCY_RETENTION, preserve=snapshot_path
+            )
             return snapshot_path
         except (UcaParseError, DisabledStoreError, PackageError, BackupError, OSError) as exc:
             logger.warning("Skipped local emergency backup: %s", exc)
-            note = f"Skipped local emergency backup: {exc}"
-            self._last_warning = f"{self._last_warning}; {note}" if self._last_warning else note
+            self._append_warning(f"Skipped local emergency backup: {exc}")
             return None
+
+    def _append_warning(self, note: str) -> None:
+        self._last_warning = f"{self._last_warning}; {note}" if self._last_warning else note
 
     def list_local_backups(self) -> list[Path]:
         return self.list_cloud_backups(self.local_backups_dir)
 
-    def maybe_auto_backup(self, actions: Sequence[Action]) -> Path | None:
-        self._last_warning = None
+    def maybe_auto_backup(
+        self,
+        actions: Sequence[Action],
+        *,
+        clear_warning: bool = True,
+    ) -> Path | None:
+        with self._lock:
+            return self._maybe_auto_backup_unlocked(
+                actions,
+                clear_warning=clear_warning,
+            )
+
+    def _maybe_auto_backup_unlocked(
+        self,
+        actions: Sequence[Action],
+        *,
+        clear_warning: bool = True,
+    ) -> Path | None:
+        if clear_warning:
+            self._last_warning = None
         if self._config is None or not self._config.auto_backup_enabled:
             return None
         cloud_dir = self._config.cloud_backup_dir
         if cloud_dir is None:
             return None
-        ok, reason = validate_cloud_backup_dir(cloud_dir)
+        try:
+            ok, reason = validate_cloud_backup_dir(cloud_dir)
+        except OSError as exc:
+            self._append_warning(f"Skipped cloud auto-backup: {exc}")
+            return None
         if not ok:
-            self._last_warning = f"Skipped cloud auto-backup: {reason}"
+            self._append_warning(f"Skipped cloud auto-backup: {reason}")
             return None
         try:
             snapshot_path = self.create_cloud_backup(
@@ -313,12 +379,26 @@ class BackupService:
                 retention_count=self._config.backup_retention_count,
             )
         except BackupError as exc:
-            self._last_warning = f"Skipped cloud auto-backup: {exc}"
+            self._append_warning(f"Skipped cloud auto-backup: {exc}")
             return None
         self._session_backup_done = True
         return snapshot_path
 
     def create_cloud_backup(
+        self,
+        actions: Sequence[Action],
+        *,
+        cloud_dir: Path | None = None,
+        retention_count: int | None = None,
+    ) -> Path:
+        with self._lock:
+            return self._create_cloud_backup_unlocked(
+                actions,
+                cloud_dir=cloud_dir,
+                retention_count=retention_count,
+            )
+
+    def _create_cloud_backup_unlocked(
         self,
         actions: Sequence[Action],
         *,
@@ -332,7 +412,12 @@ class BackupService:
         )
         if target_dir is None:
             raise BackupError("Cloud backup directory is not configured.")
-        ok, reason = validate_cloud_backup_dir(target_dir)
+        try:
+            ok, reason = validate_cloud_backup_dir(target_dir)
+        except OSError as exc:
+            raise BackupError(
+                f"Failed to access cloud backup directory '{target_dir}': {exc}"
+            ) from exc
         if not ok:
             raise BackupError(reason)
 
@@ -343,17 +428,17 @@ class BackupService:
         )
         keep_count = max(1, keep_count)
 
-        snapshot_path = self._next_timestamped_backup_path(target_dir)
         try:
+            snapshot_path = self._next_timestamped_backup_path(target_dir)
             self._packager.export_bundle(
                 actions,
                 snapshot_path,
                 bundle_type="full_backup",
             )
-        except PackageError as exc:
+        except (PackageError, OSError) as exc:
             raise BackupError(f"Failed to create cloud backup: {exc}") from exc
 
-        self.prune_cloud_backups(target_dir, keep_count)
+        self.prune_cloud_backups(target_dir, keep_count, preserve=snapshot_path)
         return snapshot_path
 
     def _next_timestamped_backup_path(self, target_dir: Path) -> Path:
@@ -365,31 +450,64 @@ class BackupService:
             time.sleep(0.000002)
 
     def list_cloud_backups(self, cloud_dir: Path | None = None) -> list[Path]:
+        with self._lock:
+            return self._list_cloud_backups_unlocked(cloud_dir)
+
+    def _list_cloud_backups_unlocked(self, cloud_dir: Path | None = None) -> list[Path]:
         target_dir = (
             cloud_dir
             if cloud_dir is not None
             else (self._config.cloud_backup_dir if self._config is not None else None)
         )
-        if target_dir is None or not target_dir.is_dir():
+        if target_dir is None:
             return []
-        matches: list[tuple[str, Path]] = []
-        for entry in target_dir.iterdir():
-            if not entry.is_file():
-                continue
-            matched = CLOUD_BACKUP_PATTERN.match(entry.name)
-            if matched:
-                matches.append((matched.group(1), entry))
+        try:
+            if not target_dir.is_dir():
+                return []
+            matches: list[tuple[str, Path]] = []
+            for entry in target_dir.iterdir():
+                if not entry.is_file():
+                    continue
+                matched = CLOUD_BACKUP_PATTERN.match(entry.name)
+                if matched:
+                    matches.append((matched.group(1), entry))
+        except OSError as exc:
+            raise BackupError(
+                f"Failed to list backups in '{target_dir}': {exc}"
+            ) from exc
         matches.sort(key=lambda item: item[0], reverse=True)
         return [item[1] for item in matches]
 
-    def prune_cloud_backups(self, cloud_dir: Path, retention_count: int) -> list[Path]:
-        keep = max(1, retention_count)
-        newest_first = self.list_cloud_backups(cloud_dir)
-        removed: list[Path] = []
-        for stale in newest_first[keep:]:
-            try:
-                stale.unlink(missing_ok=True)
-                removed.append(stale)
-            except OSError as exc:
-                raise BackupError(f"Failed to prune old backup '{stale}': {exc}") from exc
-        return removed
+    def prune_cloud_backups(
+        self,
+        cloud_dir: Path,
+        retention_count: int,
+        *,
+        preserve: Path | None = None,
+    ) -> list[Path]:
+        with self._lock:
+            keep = max(1, retention_count)
+            newest_first = self.list_cloud_backups(cloud_dir)
+            if preserve is not None:
+                preserve_resolved = preserve.resolve(strict=False)
+                preserved = [
+                    p for p in newest_first if p.resolve(strict=False) == preserve_resolved
+                ]
+                others = [
+                    p for p in newest_first if p.resolve(strict=False) != preserve_resolved
+                ]
+                to_remove = (
+                    others[max(0, keep - len(preserved)) :]
+                    if preserved
+                    else newest_first[keep:]
+                )
+            else:
+                to_remove = newest_first[keep:]
+            removed: list[Path] = []
+            for stale in to_remove:
+                try:
+                    stale.unlink(missing_ok=True)
+                    removed.append(stale)
+                except OSError as exc:
+                    raise BackupError(f"Failed to prune old backup '{stale}': {exc}") from exc
+            return removed

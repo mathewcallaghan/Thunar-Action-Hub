@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,7 @@ def test_save_and_load_round_trip_with_explicit_path(tmp_path: Path) -> None:
 
     store.save(records)
     assert store_path.exists()
+    assert (store_path.stat().st_mode & 0o777) == 0o600
     assert not list(store_path.parent.glob(".tmp_*"))
 
     loaded = store.load()
@@ -118,7 +120,9 @@ def test_save_preserves_symlink_target_permissions_and_dangling_symlink(tmp_path
     assert not list(dotfiles_dir.glob(".tmp_*"))
 
 
-def test_split_and_merge_preserves_exact_ordering_and_clamps_orphans() -> None:
+def test_split_and_merge_preserves_exact_ordering_and_clamps_orphans(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     combined = [
         _make_action("d0", "Top Disabled", enabled=False),
         _make_action("e1", "First Enabled", enabled=True),
@@ -160,8 +164,10 @@ def test_split_and_merge_preserves_exact_ordering_and_clamps_orphans() -> None:
             relative_index=999,
         ),
     ]
-    merged_with_orphans = merge_actions([enabled[1]], extra_records)
+    with caplog.at_level(logging.WARNING, logger="thunar_action_hub.core.disabled_store"):
+        merged_with_orphans = merge_actions([enabled[1]], extra_records)
     ids = [a.unique_id for a in merged_with_orphans]
     assert ids.count("e2") == 1
     assert ids[0] == "orphan_neg"
     assert ids[-1] == "orphan_far"
+    assert any("unique-id 'e2'" in rec.message for rec in caplog.records)

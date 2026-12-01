@@ -1,8 +1,10 @@
 import os
 from pathlib import Path
 
+import pytest
 from PyQt6.QtWidgets import QApplication
 
+from thunar_action_hub.core.auditor import DependencyAuditor
 from thunar_action_hub.core.models import Action
 from thunar_action_hub.ui.views.action_editor_dialog import ActionEditorDialog
 
@@ -125,7 +127,8 @@ def test_editor_managed_script_mode_creates_and_updates_script_on_save(
     assert expected_file.is_file()
     assert os.access(expected_file, os.X_OK)
     assert "echo create" in expected_file.read_text(encoding="utf-8")
-    assert created.command == "~/.local/share/thunar-action-hub/scripts/convert_images %F %n"
+    assert created.command == f"{expected_file} %F %n"
+    assert DependencyAuditor().audit_action(created).is_ok
 
     # Re-opening in edit mode selects Managed Script automatically and loads disk content.
     edit_dialog = ActionEditorDialog(created)
@@ -138,10 +141,7 @@ def test_editor_managed_script_mode_creates_and_updates_script_on_save(
     edit_dialog.accept()
     assert edit_dialog.result() == 1
     assert "echo v2" in expected_file.read_text(encoding="utf-8")
-    assert (
-        edit_dialog.build_action().command
-        == "~/.local/share/thunar-action-hub/scripts/convert_images %F %n"
-    )
+    assert edit_dialog.build_action().command == f"{expected_file} %F %n"
 
 
 def test_editor_populates_existing_submenus_in_combo(qapp: QApplication) -> None:
@@ -156,3 +156,117 @@ def test_editor_populates_existing_submenus_in_combo(qapp: QApplication) -> None
     dialog.accept()
     assert dialog.result() == 1
     assert dialog.build_action().submenu == "Images/Convert"
+
+
+def test_editor_duplicate_managed_script_creates_separate_script_file(
+    qapp: QApplication,
+    xdg_data_home: Path,
+) -> None:
+    assert qapp is not None
+    scripts_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    orig_script = scripts_dir / "convert_images.sh"
+    orig_script.write_text("#!/usr/bin/env bash\necho original\n", encoding="utf-8")
+    orig_script.chmod(0o755)
+
+    original = Action(
+        unique_id="1700000000000000-42",
+        name="Convert Images",
+        command=f"{orig_script} %F",
+        action_types=["image-files"],
+    )
+
+    dup_dialog = ActionEditorDialog(original, duplicate_mode=True)
+    assert dup_dialog.command_tab.is_managed_mode()
+    assert dup_dialog.command_tab.script_editor.filename_edit.text() == "convert_images_copy.sh"
+    assert "echo original" in dup_dialog.command_tab.script_editor.editor.toPlainText()
+
+    dup_dialog.command_tab.script_editor.editor.setPlainText(
+        "#!/usr/bin/env bash\necho duplicated\n"
+    )
+    dup_dialog.accept()
+    assert dup_dialog.result() == 1
+
+    duplicated = dup_dialog.build_action()
+    copy_script = scripts_dir / "convert_images_copy.sh"
+    assert copy_script.is_file()
+    assert "echo duplicated" in copy_script.read_text(encoding="utf-8")
+    assert "echo original" in orig_script.read_text(encoding="utf-8")
+    assert duplicated.command == f"{copy_script} %F"
+
+
+def test_editor_duplicate_managed_script_preserves_extension_when_renaming_action(
+    qapp: QApplication,
+    xdg_data_home: Path,
+) -> None:
+    assert qapp is not None
+    scripts_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    orig_script = scripts_dir / "resize.sh"
+    orig_script.write_text("#!/usr/bin/env bash\necho resize\n", encoding="utf-8")
+    orig_script.chmod(0o755)
+
+    original = Action(
+        unique_id="1700000000000000-43",
+        name="Resize",
+        command=f"{orig_script} %F",
+        action_types=["image-files"],
+    )
+
+    dup_dialog = ActionEditorDialog(original, duplicate_mode=True)
+    assert dup_dialog.command_tab.script_editor.filename_edit.text() == "resize_copy.sh"
+    dup_dialog.name_edit.setText("Resize WebP")
+    assert dup_dialog.command_tab.script_editor.filename_edit.text() == "resize_copy.sh"
+    dup_dialog.accept()
+    assert dup_dialog.result() == 1
+    assert dup_dialog.build_action().command == f"{scripts_dir / 'resize_copy.sh'} %F"
+
+
+def test_editor_managed_script_prompts_on_overwrite_and_handles_decline(
+    qapp: QApplication,
+    xdg_data_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    scripts_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    existing_script = scripts_dir / "existing_tool.sh"
+    existing_script.write_text("#!/bin/sh\necho original_v1\n", encoding="utf-8")
+    existing_script.chmod(0o755)
+
+    dialog = ActionEditorDialog()
+    dialog.name_edit.setText("Action That Collides")
+    dialog.command_tab.set_managed_mode(True)
+    dialog.command_tab.script_editor.filename_edit.setText("existing_tool.sh")
+    dialog.command_tab.script_editor.editor.setPlainText("#!/bin/sh\necho overwritten_v2\n")
+    dialog.type_checkboxes["other-files"].setChecked(True)
+
+    # 1. User declines overwrite -> dialog does not accept and file is unmodified.
+    monkeypatch.setattr(dialog, "confirm_script_overwrite", lambda _p: False)
+    dialog.accept()
+    assert dialog.result() == 0
+    assert "already exists" in dialog.validation_label.text().lower()
+    assert existing_script.read_text(encoding="utf-8") == "#!/bin/sh\necho original_v1\n"
+
+    # 2. User confirms overwrite -> dialog accepts and file is updated.
+    monkeypatch.setattr(dialog, "confirm_script_overwrite", lambda _p: True)
+    dialog.accept()
+    assert dialog.result() == 1
+    assert existing_script.read_text(encoding="utf-8") == "#!/bin/sh\necho overwritten_v2\n"
+
+
+def test_editor_rejects_invalid_xml_control_characters(qapp: QApplication) -> None:
+    assert qapp is not None
+    dialog = ActionEditorDialog()
+    dialog.name_edit.setText("ANSI Command")
+    dialog.command_edit.setText("echo \x1b[31mred\x1b[0m")
+    dialog.type_checkboxes["other-files"].setChecked(True)
+    dialog.accept()
+    assert dialog.result() == 0
+    assert "invalid xml character" in dialog.validation_label.text().lower()
+
+    dialog.command_edit.setText("echo clean")
+    dialog.name_edit.setText("Bad\x00Name")
+    dialog.accept()
+    assert dialog.result() == 0
+    assert "u+0000" in dialog.validation_label.text().lower()

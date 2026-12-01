@@ -44,6 +44,7 @@ class ScriptEditorWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(cast(Any, parent))
         self._filename_dirty = False
+        self._loaded_rel_path: str | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -121,9 +122,31 @@ class ScriptEditorWidget(QWidget):
             self.params_edit.insert(token)
         self.params_edit.setFocus()
 
-    def set_suggested_name(self, name: str, *, force: bool = False) -> None:
+    def set_suggested_name(
+        self,
+        name: str,
+        *,
+        force: bool = False,
+        scripts_dir: Path | None = None,
+    ) -> None:
         if force or not self._filename_dirty:
-            self.filename_edit.setText(slugify_script_name(name))
+            base_slug = slugify_script_name(name)
+            final_name = base_slug
+            if scripts_dir is not None and self._loaded_rel_path is None:
+                orig_stem = Path(base_slug).stem
+                suffix = Path(base_slug).suffix
+                idx = 1
+                cand = scripts_dir / final_name
+                while cand.exists() or cand.is_symlink():
+                    idx += 1
+                    final_name = f"{orig_stem}_{idx}{suffix}" if suffix else f"{base_slug}_{idx}"
+                    cand = scripts_dir / final_name
+            self.filename_edit.setText(final_name)
+
+    def set_duplicate_target(self, rel_name: str) -> None:
+        self._filename_dirty = True
+        self._loaded_rel_path = None
+        self.filename_edit.setText(rel_name)
 
     def load_script(
         self,
@@ -133,6 +156,7 @@ class ScriptEditorWidget(QWidget):
         params: str = "",
     ) -> None:
         self._filename_dirty = True
+        self._loaded_rel_path = rel_name
         self.filename_edit.setText(rel_name)
         self.params_edit.setText(params)
         target = scripts_dir / rel_name
@@ -154,6 +178,15 @@ class ScriptEditorWidget(QWidget):
 
     def command_params(self) -> str:
         return " ".join(self.params_edit.text().split())
+
+    def would_overwrite_existing(self, scripts_dir: Path) -> Path | None:
+        rel = self.relative_script_name()
+        if not rel or self._loaded_rel_path == rel:
+            return None
+        target = (scripts_dir / rel).resolve(strict=False)
+        if target.exists() or target.is_symlink():
+            return target
+        return None
 
     def validate(self, scripts_dir: Path) -> tuple[Path | None, str | None]:
         rel = self.relative_script_name()

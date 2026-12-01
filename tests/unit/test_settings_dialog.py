@@ -42,6 +42,7 @@ def test_settings_dialog_security_notice_and_browse_dir(
     assert qapp is not None
     cfg = ConfigManager(ini_path=xdg_config_home / "settings_notice.ini")
     dlg = SettingsDialog(cfg)
+    assert "on workspace save" in dlg.auto_backup_checkbox.text()
     assert (
         dlg.security_notice_label.text()
         == "Notice: Cloud backups contain local shell scripts unencrypted."

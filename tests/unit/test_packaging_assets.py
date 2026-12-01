@@ -35,8 +35,12 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     assert "--windowed" in build_text
     assert "--collect-data thunar_action_hub" in build_text
     assert "--copy-metadata thunar-action-hub" in build_text
+    assert "--hidden-import defusedxml.ElementTree" in build_text
+    assert "--hidden-import defusedxml.common" in build_text
     assert "sha256sum -c -" in build_text
     assert "continuous" not in build_text
+    assert "--runtime-file" in build_text
+    assert "type2-runtime/releases/download/${RUNTIME_VERSION}" in build_text
     assert 'export GIO_MODULE_DIR=""' in build_text
     assert 'export GIO_EXTRA_MODULES=""' in build_text
     assert 'export QT_IM_MODULE="${QT_IM_MODULE:-compose}"' in build_text

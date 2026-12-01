@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from thunar_action_hub.core.models import Action, ActionBundle
+from thunar_action_hub.storage.deployer import AssetDeployer
 from thunar_action_hub.storage.packager import (
     ActionPackager,
     BundledIconEntry,
@@ -453,3 +454,356 @@ def test_detect_collisions_blocks_symlink_escape_and_never_hashes_outside_roots(
     with pytest.raises(PackageError):
         ActionPackager().detect_collisions(bad_icon_loaded, [])
     assert hashed_paths == []
+
+
+def test_duplicate_icon_basenames_deploy_distinct_files(
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_data_home: Path,
+) -> None:
+    dir_a = tmp_home / "IconsA"
+    dir_b = tmp_home / "IconsB"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+    icon_a = dir_a / "logo.png"
+    icon_b = dir_b / "logo.png"
+    icon_a.write_bytes(b"ICON-A")
+    icon_b.write_bytes(b"ICON-B")
+
+    archive = tmp_path / "dup_icons.uca.tar.gz"
+    packager = ActionPackager()
+    packager.export_bundle(
+        [
+            Action(unique_id="1", name="One", icon=str(icon_a), command="echo 1"),
+            Action(unique_id="2", name="Two", icon=str(icon_b), command="echo 2"),
+        ],
+        archive,
+    )
+
+    loaded = packager.inspect_archive(archive)
+    assert [e.filename for e in loaded.icon_entries] == ["logo.png", "2_logo.png"]
+
+    result = AssetDeployer().deploy_bundle(loaded)
+    icons_dir = xdg_data_home / "thunar-action-hub" / "icons"
+    assert (icons_dir / "logo.png").read_bytes() == b"ICON-A"
+    assert (icons_dir / "2_logo.png").read_bytes() == b"ICON-B"
+    assert result.actions[0].icon == str(icons_dir / "logo.png")
+    assert result.actions[1].icon == str(icons_dir / "2_logo.png")
+
+
+def test_inspect_archive_enforces_max_member_limit_while_streaming(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive = tmp_path / "many.uca.tar.gz"
+    ActionPackager().export_bundle(
+        [Action(unique_id="1", name="One", command="echo 1")],
+        archive,
+    )
+    monkeypatch.setattr("thunar_action_hub.storage.packager.MAX_ARCHIVE_MEMBERS", 1)
+    with pytest.raises(PackageError, match="maximum member limit"):
+        ActionPackager().inspect_archive(archive)
+
+
+def test_inspect_rejects_dot_tar_members_cleanly(tmp_path: Path) -> None:
+    packager = ActionPackager()
+    for member_name in (".", "./"):
+        dot_tar = tmp_path / f"dot_{len(member_name)}.uca.tar.gz"
+        info = tarfile.TarInfo(name=member_name)
+        info.type = tarfile.DIRTYPE
+        _build_malicious_tar(dot_tar, [(info, b"")])
+        with pytest.raises(PackageError):
+            packager.inspect_archive(dot_tar)
+
+
+def test_detect_collisions_deduplicates_identical_icon_archive_paths(
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_data_home: Path,
+) -> None:
+    dir_a = tmp_home / "IconsA"
+    dir_b = tmp_home / "IconsB"
+    dir_c = tmp_home / "IconsC"
+    for d in (dir_a, dir_b, dir_c):
+        d.mkdir(parents=True)
+    icon_a = dir_a / "logo.png"
+    icon_b = dir_b / "logo.png"
+    icon_c = dir_c / "logo.png"
+    icon_a.write_bytes(b"ICON-H1")
+    icon_b.write_bytes(b"ICON-H2")
+    icon_c.write_bytes(b"ICON-H2")
+
+    archive = tmp_path / "three_icons.uca.tar.gz"
+    packager = ActionPackager()
+    packager.export_bundle(
+        [
+            Action(unique_id="1", name="One", icon=str(icon_a), command="echo 1"),
+            Action(unique_id="2", name="Two", icon=str(icon_b), command="echo 2"),
+            Action(unique_id="3", name="Three", icon=str(icon_c), command="echo 3"),
+        ],
+        archive,
+    )
+    loaded = packager.inspect_archive(archive)
+
+    icons_dir = xdg_data_home / "thunar-action-hub" / "icons"
+    icons_dir.mkdir(parents=True)
+    (icons_dir / "2_logo.png").write_bytes(b"DIFFERENT-EXISTING")
+
+    report = packager.detect_collisions(loaded, [])
+    assert [c.archive_path for c in report.icon_collisions] == ["icons/2_logo.png"]
+
+
+def test_export_bundle_handles_xdg_data_home_script_tokens(
+    tmp_path: Path,
+    xdg_data_home: Path,
+) -> None:
+    managed_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    managed_dir.mkdir(parents=True)
+    script = managed_dir / "xdg_script.sh"
+    script.write_text("#!/bin/sh\necho xdg\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    archive = tmp_path / "xdg_bundle.uca.tar.gz"
+    packager = ActionPackager()
+    bundle = packager.export_bundle(
+        [
+            Action(
+                unique_id="xdg-1",
+                name="XDG Action",
+                command="$XDG_DATA_HOME/thunar-action-hub/scripts/xdg_script.sh %f",
+            )
+        ],
+        archive,
+    )
+    assert set(bundle.scripts.keys()) == {"scripts/xdg_script.sh"}
+    loaded = packager.inspect_archive(archive)
+    result = AssetDeployer().deploy_bundle(loaded)
+    assert result.actions[0].command == f"{script} %f"
+
+
+def test_export_ignores_bare_argument_tokens_matching_managed_scripts(
+    tmp_path: Path,
+    xdg_data_home: Path,
+) -> None:
+    managed_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    managed_dir.mkdir(parents=True)
+    managed_backup = managed_dir / "backup"
+    managed_backup.write_text("#!/bin/sh\necho backup\n", encoding="utf-8")
+    managed_backup.chmod(0o755)
+
+    archive = tmp_path / "arg_check.uca.tar.gz"
+    bundle = ActionPackager().export_bundle(
+        [Action(unique_id="1", name="Echo", command="echo backup %f")],
+        archive,
+    )
+    assert bundle.scripts == {}
+
+
+def test_inspect_rejects_noncanonical_dot_prefix_and_duplicate_members(
+    tmp_path: Path,
+) -> None:
+    packager = ActionPackager()
+
+    dot_prefix_tar = tmp_path / "dot_prefix.uca.tar.gz"
+    manifest_bytes = b"{}"
+    info = tarfile.TarInfo(name="./manifest.json")
+    info.size = len(manifest_bytes)
+    _build_malicious_tar(dot_prefix_tar, [(info, manifest_bytes)])
+    with pytest.raises(PackageError, match="non-canonical"):
+        packager.inspect_archive(dot_prefix_tar)
+
+    good_tar = tmp_path / "good_src.uca.tar.gz"
+    packager.export_bundle([Action(unique_id="1", name="A", command="ls")], good_tar)
+    dup_tar = tmp_path / "dup_member.uca.tar.gz"
+    with tarfile.open(good_tar, "r:gz") as src, tarfile.open(dup_tar, "w:gz") as dst:
+        for member in src.getmembers():
+            raw = src.extractfile(member)
+            data = raw.read() if raw is not None else b""
+            copy_info = tarfile.TarInfo(name=member.name)
+            copy_info.size = len(data)
+            dst.addfile(copy_info, io.BytesIO(data))
+            if member.name == "actions.xml":
+                dst.addfile(copy_info, io.BytesIO(data))
+    with pytest.raises(PackageError, match="Duplicate archive member"):
+        packager.inspect_archive(dup_tar)
+
+
+def test_inspect_rejects_unchecksummed_files_and_duplicate_destinations(
+    tmp_path: Path,
+) -> None:
+    packager = ActionPackager()
+    extra_tar = tmp_path / "extra_file.uca.tar.gz"
+    good_tar = tmp_path / "base_good.uca.tar.gz"
+    packager.export_bundle([Action(unique_id="1", name="A", command="ls")], good_tar)
+
+    with tarfile.open(good_tar, "r:gz") as src, tarfile.open(extra_tar, "w:gz") as dst:
+        for member in src.getmembers():
+            raw = src.extractfile(member)
+            data = raw.read() if raw is not None else b""
+            dst.addfile(member, io.BytesIO(data))
+        extra_info = tarfile.TarInfo(name="unexpected.sh")
+        extra_data = b"echo unchecksummed\n"
+        extra_info.size = len(extra_data)
+        dst.addfile(extra_info, io.BytesIO(extra_data))
+
+    with pytest.raises(PackageError, match="unchecksummed or unexpected member"):
+        packager.inspect_archive(extra_tar)
+
+    dup_script_tar = tmp_path / "dup_script.uca.tar.gz"
+    _write_crafted_manifest_bundle(
+        dup_script_tar,
+        scripts=[
+            {
+                "archive_path": "scripts/a.sh",
+                "portable_path": "$HOME/scripts/a.sh",
+                "target_subdir": "managed",
+                "rel_path": "target.sh",
+            },
+            {
+                "archive_path": "scripts/b.sh",
+                "portable_path": "$HOME/scripts/b.sh",
+                "target_subdir": "managed",
+                "rel_path": "target.sh",
+            },
+        ],
+    )
+    with pytest.raises(PackageError, match="Duplicate script destination rel_path"):
+        packager.inspect_archive(dup_script_tar)
+
+    dup_icon_tar = tmp_path / "dup_icon.uca.tar.gz"
+    _write_crafted_manifest_bundle(
+        dup_icon_tar,
+        icons=[
+            {
+                "archive_path": "icons/a.png",
+                "portable_original": "$HOME/a.png",
+                "filename": "target.png",
+            },
+            {
+                "archive_path": "icons/b.png",
+                "portable_original": "$HOME/b.png",
+                "filename": "target.png",
+            },
+        ],
+    )
+    with pytest.raises(PackageError, match="Conflicting icon filename"):
+        packager.inspect_archive(dup_icon_tar)
+
+
+def test_inspect_archive_deduplicates_incoming_action_unique_ids(
+    tmp_path: Path,
+) -> None:
+    packager = ActionPackager()
+    dup_actions = [
+        Action(unique_id="shared-id", name="Action One", command="echo 1"),
+        Action(unique_id="shared-id", name="Action Two", command="echo 2"),
+    ]
+    bundle_path = tmp_path / "dup_id.uca.tar.gz"
+    packager.export_bundle(dup_actions, bundle_path)
+
+    loaded = packager.inspect_archive(bundle_path)
+    uids = [a.unique_id for a in loaded.bundle.actions]
+    assert len(uids) == 2
+    assert uids[0] != uids[1]
+
+
+def test_export_and_detect_collisions_wrap_oserror_as_package_error(
+    tmp_path: Path,
+    xdg_data_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    script = scripts_dir / "tool.sh"
+    script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    packager = ActionPackager()
+    archive = tmp_path / "ok.uca.tar.gz"
+    packager.export_bundle([Action(unique_id="1", name="T", command=f"{script} %f")], archive)
+    loaded = packager.inspect_archive(archive)
+
+    monkeypatch.setattr(
+        "thunar_action_hub.storage.packager.sha256_file",
+        lambda _p: (_ for _ in ()).throw(PermissionError("unreadable")),
+    )
+    with pytest.raises(PackageError, match="Failed to inspect existing script"):
+        packager.detect_collisions(loaded, [])
+
+    real_read_bytes = Path.read_bytes
+
+    def _deny_read(self_path: Path) -> bytes:
+        if self_path == script:
+            raise PermissionError("unreadable script")
+        return real_read_bytes(self_path)
+
+    monkeypatch.setattr(Path, "read_bytes", _deny_read)
+    with pytest.raises(PackageError, match="Failed to read script"):
+        packager.export_bundle(
+            [Action(unique_id="1", name="T", command=f"{script} %f")],
+            tmp_path / "fail.uca.tar.gz",
+        )
+
+
+def test_export_ignores_managed_path_arguments_to_file_utilities(
+    tmp_path: Path,
+    xdg_data_home: Path,
+) -> None:
+    managed_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    managed_dir.mkdir(parents=True)
+    notes = managed_dir / "notes.txt"
+    notes.write_text("template\n", encoding="utf-8")
+    run_script = managed_dir / "run.sh"
+    run_script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    run_script.chmod(0o755)
+
+    archive = tmp_path / "file_util.uca.tar.gz"
+    bundle = ActionPackager().export_bundle(
+        [
+            Action(unique_id="1", name="Copy", command=f"cp %f {notes}"),
+            Action(unique_id="2", name="Wrapped", command=f"bash -c '{run_script} %f'"),
+        ],
+        archive,
+    )
+    assert set(bundle.scripts.keys()) == {"scripts/run.sh"}
+
+
+def test_tokenize_command_for_scripts_does_not_probe_redirection_file_descriptors(
+    tmp_path: Path,
+    xdg_data_home: Path,
+) -> None:
+    managed_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    managed_dir.mkdir(parents=True)
+    trap_script = managed_dir / "1"
+    trap_script.write_text("#!/bin/sh\necho trap\n", encoding="utf-8")
+    trap_script.chmod(0o755)
+
+    archive = tmp_path / "redir_trap.uca.tar.gz"
+    bundle = ActionPackager().export_bundle(
+        [
+            Action(unique_id="1", name="Redir", command="echo ok 2>&1"),
+            Action(unique_id="2", name="RedirOut", command="echo ok >/dev/null 2>&1"),
+        ],
+        archive,
+    )
+    assert bundle.scripts == {}
+    assert "scripts/1" not in bundle.scripts
+
+
+def test_export_sets_private_mode_and_inspect_uses_no_tempdir_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive = tmp_path / "private.uca.tar.gz"
+    packager = ActionPackager()
+    packager.export_bundle([Action(unique_id="1", name="One", command="echo 1")], archive)
+    assert (archive.stat().st_mode & 0o777) == 0o600
+
+    monkeypatch.setattr(
+        "thunar_action_hub.storage.packager.tempfile.TemporaryDirectory",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("inspect_archive should not create staging tempdirs")
+        ),
+    )
+    loaded = packager.inspect_archive(archive)
+    assert [a.unique_id for a in loaded.bundle.actions] == ["1"]

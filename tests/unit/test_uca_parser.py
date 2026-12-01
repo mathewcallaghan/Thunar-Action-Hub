@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 
 import pytest
@@ -231,3 +232,102 @@ def test_parse_xml_rejects_entity_expansion(monkeypatch: pytest.MonkeyPatch) -> 
         parser.parse_string(entity_xml)
     with pytest.raises(UcaParseError):
         parser.parse_string(xxe_xml)
+
+
+def test_parse_ignores_empty_xml_lang_without_overwriting_primary_fields() -> None:
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<actions>
+    <action>
+        <name>Primary Name</name>
+        <name xml:lang="">Empty Lang Name</name>
+        <name xml:lang="de">Deutscher Name</name>
+        <description>Primary Desc</description>
+        <description xml:lang="">Empty Lang Desc</description>
+        <command>echo ok</command>
+    </action>
+</actions>
+"""
+    actions = UcaParser().parse_string(xml_text)
+    assert len(actions) == 1
+    assert actions[0].name == "Primary Name"
+    assert actions[0].localized_names == {"de": "Deutscher Name"}
+    assert actions[0].description == "Primary Desc"
+    assert actions[0].localized_descriptions == {}
+
+
+def test_serialize_rejects_invalid_xml_1_0_control_characters_and_surrogates() -> None:
+    parser = UcaParser()
+    bad_actions = [
+        Action(unique_id="1-1", name="Ansi", command="printf '\x1b[31mhi\x1b[0m'"),
+        Action(unique_id="1-2", name="Null", command="echo \x00"),
+        Action(unique_id="1-3", name="Bell", description="desc\x07"),
+        Action(unique_id="1-4", name="FF", submenu="Sub\x0c"),
+        Action(unique_id="1-5", name="NonChar", icon="icon\ufffe"),
+        Action(unique_id="1-6", name="Surrogate", command="echo \ud800"),
+        Action(unique_id="1-7", name="BadLang", command="echo ok", localized_names={"de\x1b": "x"}),
+    ]
+    for bad in bad_actions:
+        with pytest.raises(UcaParseError, match="Invalid XML character"):
+            parser.serialize([bad])
+
+    valid = Action(
+        unique_id="1-ok",
+        name="Tabs and Newlines",
+        command="echo\tline1\nline2",
+        action_types=["other-files"],
+    )
+    xml_out = parser.serialize([valid])
+    assert parser.parse_string(xml_out)[0].command == "echo\tline1\nline2"
+
+
+def test_parse_deduplicates_duplicate_unique_ids(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<actions>
+    <action>
+        <name>First</name>
+        <unique-id>dup-1</unique-id>
+        <command>echo 1</command>
+    </action>
+    <action>
+        <name>Second</name>
+        <unique-id>dup-1</unique-id>
+        <command>echo 2</command>
+    </action>
+</actions>
+"""
+    with caplog.at_level(logging.WARNING, logger="thunar_action_hub.core.uca_parser"):
+        actions = UcaParser().parse_string(xml_text)
+
+    assert len(actions) == 2
+    assert actions[0].unique_id == "dup-1"
+    assert actions[1].unique_id != "dup-1"
+    assert actions[1].name == "Second"
+    assert any("Duplicate unique-id 'dup-1'" in rec.message for rec in caplog.records)
+
+
+def test_parse_ignores_bare_lang_and_logs_warning_for_empty_xml_lang(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<actions>
+    <action>
+        <name lang="fr">Bare Lang Fallback Ignored</name>
+        <name>Primary Name</name>
+        <name xml:lang="">Empty Locale</name>
+        <description xml:lang="">Empty Desc Locale</description>
+        <command>echo ok</command>
+    </action>
+</actions>
+"""
+    with caplog.at_level(logging.WARNING, logger="thunar_action_hub.core.uca_parser"):
+        actions = UcaParser().parse_string(xml_text)
+
+    assert len(actions) == 1
+    assert actions[0].name == "Primary Name"
+    assert actions[0].localized_names == {}
+    assert actions[0].localized_descriptions == {}
+    messages = [rec.message for rec in caplog.records]
+    assert any("<name> with empty xml:lang" in msg for msg in messages)
+    assert any("<description> with empty xml:lang" in msg for msg in messages)

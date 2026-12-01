@@ -1,4 +1,3 @@
-import os
 import re
 import shlex
 from collections.abc import Sequence
@@ -19,10 +18,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from thunar_action_hub.config import get_managed_scripts_dir
+from thunar_action_hub.config import expand_user_path_token, get_managed_scripts_dir
 from thunar_action_hub.core.auditor import _is_explicit_path
+from thunar_action_hub.storage.deployer import _scan_shell_words
 from thunar_action_hub.ui.theme import is_dark_palette, status_colors
-from thunar_action_hub.ui.views.editor_tabs.script_editor_widget import ScriptEditorWidget
+from thunar_action_hub.ui.views.editor_tabs.script_editor_widget import (
+    ScriptEditorWidget,
+    slugify_script_name,
+)
 
 _THUNAR_PARAM_RE = re.compile(r"%(?:[fFdDnNuU]|%)")
 _THUNAR_PARAMS: tuple[tuple[str, str], ...] = (
@@ -36,25 +39,66 @@ _THUNAR_PARAMS: tuple[tuple[str, str], ...] = (
     ("%U", "All selected URIs"),
     ("%%", "Literal percent sign"),
 )
-_PORTABLE_MANAGED_PREFIX = "~/.local/share/thunar-action-hub/scripts"
+_SHELL_OPERATOR_TOKEN_RE = re.compile(r"^[;|&<>]+$")
+_DIRECT_INTERPRETERS = frozenset({"bash", "dash", "sh", "zsh", "python", "python3"})
+_SHELL_META_CHARS = frozenset("'\"\\$`();&|*?![]{}<>~")
 
 
-def _expand_token(token: str, home: Path) -> Path:
-    if token.startswith("~/"):
-        return home / token[2:]
-    if token.startswith("$HOME/"):
-        return home / token[6:]
-    if token.startswith("${HOME}/"):
-        return home / token[8:]
-    return Path(os.path.expandvars(token)).expanduser()
+def _format_param_tokens(command: str, start_tok_idx: int) -> str:
+    raw_spans = _scan_shell_words(command)
+    if start_tok_idx >= len(raw_spans):
+        return ""
+    param_pieces: list[str] = []
+    for _s, _e, raw_word in raw_spans[start_tok_idx:]:
+        if (
+            len(raw_word) >= 2
+            and raw_word.startswith('"')
+            and raw_word.endswith('"')
+            and any(c in raw_word for c in ("$", "`"))
+        ):
+            param_pieces.append(raw_word)
+        else:
+            try:
+                decoded = shlex.split(raw_word)
+                tok_val = decoded[0] if len(decoded) == 1 else raw_word
+            except ValueError:
+                tok_val = raw_word
+            param_pieces.append(shlex.quote(tok_val))
+    return " ".join(param_pieces)
 
 
-def _relative_to_roots(candidate: Path, roots: Sequence[Path]) -> str | None:
+def _needs_shell_quoting(token: str) -> bool:
+    return any(ch.isspace() or ch in _SHELL_META_CHARS for ch in token)
+
+
+def _format_managed_dir_prefix(scripts_dir: Path) -> str:
+    home = Path.home()
+    for dir_cand, home_cand in (
+        (scripts_dir, home),
+        (scripts_dir.resolve(strict=False), home.resolve(strict=False)),
+    ):
+        if dir_cand == home_cand:
+            return "~"
+        if dir_cand.is_relative_to(home_cand):
+            return f"~/{dir_cand.relative_to(home_cand).as_posix()}"
+    return str(scripts_dir)
+
+
+def _relative_to_roots(
+    candidate: Path,
+    roots: Sequence[Path],
+) -> tuple[Path, str] | None:
     resolved_cand = candidate.resolve(strict=False)
+    has_parent_ref = ".." in candidate.parts
     for root in roots:
-        for cand_p, root_p in ((candidate, root), (resolved_cand, root.resolve(strict=False))):
+        pairs = (
+            ((resolved_cand, root.resolve(strict=False)),)
+            if has_parent_ref
+            else ((candidate, root), (resolved_cand, root.resolve(strict=False)))
+        )
+        for cand_p, root_p in pairs:
             if cand_p != root_p and cand_p.is_relative_to(root_p):
-                return cand_p.relative_to(root_p).as_posix()
+                return root, cand_p.relative_to(root_p).as_posix()
     return None
 
 
@@ -165,7 +209,7 @@ class CommandScriptTab(QWidget):
             return
         self.command_hint_label.setText("")
 
-    def _find_managed_target(self, command: str) -> tuple[str, str] | None:
+    def _find_managed_target(self, command: str) -> tuple[Path, str, str] | None:
         if not command.strip():
             return None
         managed_root = self.managed_scripts_dir
@@ -176,22 +220,28 @@ class CommandScriptTab(QWidget):
             roots.append(portable_root)
 
         try:
-            tokens = shlex.split(command)
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>")
+            lexer.whitespace_split = True
+            tokens = list(lexer)
         except ValueError:
-            tokens = command.split()
+            return None
+
+        if any(_SHELL_OPERATOR_TOKEN_RE.fullmatch(tok) for tok in tokens):
+            return None
 
         for idx, raw_tok in enumerate(tokens):
+            if idx > 1 or (idx == 1 and tokens[0] not in _DIRECT_INTERPRETERS):
+                break
             cleaned = _THUNAR_PARAM_RE.sub("", raw_tok).strip()
             if not cleaned or cleaned.startswith("-"):
                 continue
-            if _is_explicit_path(cleaned) or cleaned.startswith(
-                ("$XDG_DATA_HOME/", "${XDG_DATA_HOME}/")
-            ):
-                expanded = _expand_token(cleaned, home)
-                rel = _relative_to_roots(expanded, roots)
-                if rel is not None:
-                    params = " ".join(tokens[idx + 1 :])
-                    return rel, params
+            if _is_explicit_path(cleaned):
+                expanded = expand_user_path_token(cleaned, home)
+                matched = _relative_to_roots(expanded, roots)
+                if matched is not None:
+                    matched_root, rel = matched
+                    params = _format_param_tokens(command, idx + 1)
+                    return matched_root, rel, params
             elif idx == 0:
                 candidate = (managed_root / cleaned).resolve(strict=False)
                 resolved_root = managed_root.resolve(strict=False)
@@ -201,21 +251,68 @@ class CommandScriptTab(QWidget):
                     and candidate.is_file()
                 ):
                     rel = candidate.relative_to(resolved_root).as_posix()
-                    params = " ".join(tokens[idx + 1 :])
-                    return rel, params
+                    params = _format_param_tokens(command, idx + 1)
+                    return managed_root, rel, params
         return None
 
-    def set_command(self, command: str, *, suggested_name: str = "") -> None:
+    def _unique_duplicate_script_name(
+        self,
+        orig_rel: str,
+        *,
+        suggested_name: str,
+    ) -> str:
+        orig_path = Path(orig_rel)
+        suffix = orig_path.suffix
+        parent = orig_path.parent
+        if suggested_name.strip():
+            stem = slugify_script_name(suggested_name)
+            if suffix and stem.endswith(suffix):
+                stem = stem[: -len(suffix)] or "custom_script"
+        else:
+            stem = f"{orig_path.stem}_copy"
+
+        scripts_dir = self.managed_scripts_dir
+        idx = 1
+        while True:
+            cand_stem = stem if idx == 1 else f"{stem}_{idx}"
+            cand_name = f"{cand_stem}{suffix}"
+            rel_cand = (
+                (parent / cand_name).as_posix()
+                if parent != Path(".")
+                else cand_name
+            )
+            if rel_cand != orig_rel and not (scripts_dir / rel_cand).exists():
+                return rel_cand
+            idx += 1
+
+    def set_command(
+        self,
+        command: str,
+        *,
+        suggested_name: str = "",
+        duplicate_mode: bool = False,
+    ) -> None:
         self.command_edit.setText(command)
         self._update_command_hint(command)
         match = self._find_managed_target(command)
         if match is not None:
-            rel_name, params = match
+            matched_root, rel_name, params = match
+            target_root = (
+                self.managed_scripts_dir
+                if (self.managed_scripts_dir / rel_name).is_file()
+                else matched_root
+            )
             self.script_editor.load_script(
                 rel_name,
-                scripts_dir=self.managed_scripts_dir,
+                scripts_dir=target_root,
                 params=params,
             )
+            if duplicate_mode:
+                copy_rel = self._unique_duplicate_script_name(
+                    rel_name,
+                    suggested_name=suggested_name,
+                )
+                self.script_editor.set_duplicate_target(copy_rel)
             self.set_managed_mode(True)
             return
 
@@ -228,7 +325,14 @@ class CommandScriptTab(QWidget):
 
     def set_suggested_name(self, name: str) -> None:
         if name.strip():
-            self.script_editor.set_suggested_name(name)
+            self.script_editor.set_suggested_name(
+                name, scripts_dir=self.managed_scripts_dir
+            )
+
+    def would_overwrite_existing_script(self) -> Path | None:
+        if self.is_managed_mode():
+            return self.script_editor.would_overwrite_existing(self.managed_scripts_dir)
+        return None
 
     def validate(self) -> str | None:
         if self.is_managed_mode():
@@ -240,9 +344,17 @@ class CommandScriptTab(QWidget):
 
     def format_managed_command(self) -> str:
         rel_name = self.script_editor.relative_script_name()
-        raw_path = f"{_PORTABLE_MANAGED_PREFIX}/{rel_name}"
-        if any(ch.isspace() for ch in rel_name):
-            raw_path = f'"{raw_path}"'
+        prefix = _format_managed_dir_prefix(self.managed_scripts_dir)
+        raw_path = f"{prefix}/{rel_name}"
+        if raw_path.startswith("~/"):
+            suffix = raw_path[2:]
+            if _needs_shell_quoting(suffix):
+                if not any(ch in suffix for ch in ('"', "$", "`", "\\")):
+                    raw_path = f'"$HOME/{suffix}"'
+                else:
+                    raw_path = f"~/{shlex.quote(suffix)}"
+        elif _needs_shell_quoting(raw_path):
+            raw_path = shlex.quote(raw_path)
         params = self.script_editor.command_params()
         return f"{raw_path} {params}" if params else raw_path
 

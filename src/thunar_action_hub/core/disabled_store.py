@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import stat
 import tempfile
@@ -8,6 +9,8 @@ from pathlib import Path
 
 from thunar_action_hub.config import get_disabled_actions_path
 from thunar_action_hub.core.models import Action, DisabledActionRecord
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
@@ -64,7 +67,20 @@ def merge_actions(
 
     for order, record in enumerate(disabled_records):
         uid = record.action.unique_id
-        if uid in enabled_ids or uid in seen_disabled_ids:
+        if uid in enabled_ids:
+            logger.warning(
+                "Disabled action '%s' (unique-id '%s') collides with an enabled "
+                "action in uca.xml and was omitted during merge.",
+                record.action.name,
+                uid,
+            )
+            continue
+        if uid in seen_disabled_ids:
+            logger.warning(
+                "Duplicate disabled action unique-id '%s' for '%s' ignored during merge.",
+                uid,
+                record.action.name,
+            )
             continue
         seen_disabled_ids.add(uid)
 
@@ -172,7 +188,7 @@ class DisabledActionStore:
                 handle.write(serialized)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o644)
+            os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o600)
             os.replace(tmp_path, resolved)
             tmp_path = None
         except OSError as exc:

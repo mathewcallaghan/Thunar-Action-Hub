@@ -75,6 +75,27 @@ def expand_user_path(raw: Path | str) -> Path:
     return Path(os.path.expandvars(str(raw))).expanduser()
 
 
+def expand_user_path_token(raw_token: str, home_dir: Path | None = None) -> Path:
+    home = home_dir if home_dir is not None else Path.home()
+    if raw_token == "~":
+        return home
+    if raw_token.startswith("~/"):
+        return home / raw_token[2:]
+    if raw_token.startswith("$HOME/"):
+        return home / raw_token[6:]
+    if raw_token.startswith("${HOME}/"):
+        return home / raw_token[8:]
+    if raw_token.startswith("$XDG_DATA_HOME/"):
+        raw_xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        base = Path(raw_xdg).expanduser() if raw_xdg else home / ".local" / "share"
+        return base / raw_token[15:]
+    if raw_token.startswith("${XDG_DATA_HOME}/"):
+        raw_xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        base = Path(raw_xdg).expanduser() if raw_xdg else home / ".local" / "share"
+        return base / raw_token[17:]
+    return Path(os.path.expandvars(raw_token)).expanduser()
+
+
 def validate_cloud_backup_dir(raw: Path | str) -> tuple[bool, str]:
     text = str(raw).strip()
     if not text:

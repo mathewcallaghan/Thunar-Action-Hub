@@ -1,9 +1,11 @@
 import html
+import logging
 import os
 import re
-import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
@@ -64,7 +66,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from thunar_action_hub.config import ConfigManager, get_managed_scripts_dir
+from thunar_action_hub.config import (
+    ConfigManager,
+    get_managed_scripts_dir,
+)
 from thunar_action_hub.core.auditor import DependencyAuditor, _is_explicit_path
 from thunar_action_hub.core.disabled_store import DisabledStoreError
 from thunar_action_hub.core.models import Action, DependencyStatus, generate_unique_id
@@ -74,7 +79,13 @@ from thunar_action_hub.storage.backup_service import (
     BackupService,
     ExternalModificationError,
 )
-from thunar_action_hub.storage.deployer import AssetDeployer, AssetDeployError
+from thunar_action_hub.storage.deployer import (
+    AssetDeployer,
+    AssetDeployError,
+    _raw_aliases_for_command,
+    _replace_bare_command_tokens,
+    _replace_command_token,
+)
 from thunar_action_hub.storage.packager import ActionPackager, PackageError
 from thunar_action_hub.ui.models.action_table_model import (
     COL_COMMAND,
@@ -96,6 +107,8 @@ from thunar_action_hub.ui.views.about_dialog import AboutDialog
 from thunar_action_hub.ui.views.action_editor_dialog import ActionEditorDialog
 from thunar_action_hub.ui.views.settings_dialog import SettingsDialog
 from thunar_action_hub.ui.views.transfer_dialog import DataTransferDialog
+
+logger = logging.getLogger(__name__)
 
 _FILTER_TOOLTIP = "Clear the search filter to reorder actions safely without scrambling uca.xml."
 
@@ -309,28 +322,64 @@ def _clone_actions(actions: Sequence[Action]) -> list[Action]:
     ]
 
 
-def _expand_token_path(raw: str, home_dir: Path) -> Path:
-    if raw.startswith("~/"):
-        return (home_dir / raw[2:]).resolve(strict=False)
-    if raw.startswith("$HOME/"):
-        return (home_dir / raw[6:]).resolve(strict=False)
-    if raw.startswith("${HOME}/"):
-        return (home_dir / raw[8:]).resolve(strict=False)
-    return Path(os.path.expandvars(raw)).expanduser().resolve(strict=False)
+def _sanitized_desktop_env() -> dict[str, str] | None:
+    if "TAH_ORIG_LD_LIBRARY_PATH" not in os.environ and not getattr(sys, "frozen", False):
+        return None
+    env = os.environ.copy()
+    if "TAH_ORIG_LD_LIBRARY_PATH" in env:
+        orig_ld = env.pop("TAH_ORIG_LD_LIBRARY_PATH")
+        if orig_ld:
+            env["LD_LIBRARY_PATH"] = orig_ld
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    for var in ("GIO_MODULE_DIR", "GIO_EXTRA_MODULES"):
+        if env.get(var) == "":
+            env.pop(var, None)
+    env.pop("QT_NO_XDG_DESKTOP_PORTAL", None)
+    return env
 
 
-def _replace_path_token(command: str, aliases: Sequence[str], replacement: str) -> str:
-    updated = command
-    for alias in aliases:
-        if not alias or alias == replacement:
+def _is_thunar_running(proc_root: Path = Path("/proc")) -> bool:
+    if not proc_root.is_dir():
+        return False
+    uid = os.getuid()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if not entry.name.isdigit():
             continue
-        pattern = re.compile(
-            r"(?:(?<=^)|(?<=[\s\"'=;|&]))"
-            + re.escape(alias)
-            + r"(?:(?=$)|(?=[\s\"'=;|&]))"
-        )
-        updated = pattern.sub(lambda _m: replacement, updated)
-    return updated
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            cmdline = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not cmdline:
+            continue
+        argv0 = cmdline.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+        if Path(argv0).name.lower() == "thunar":
+            return True
+    return False
+
+
+def _wait_for_thunar_exit(
+    *,
+    timeout_s: float = 2.0,
+    poll_interval_s: float = 0.05,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while _is_thunar_running(proc_root):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll_interval_s)
+    return True
+
+
+def _raw_aliases_for_token(command: str, target: str) -> list[str]:
+    return _raw_aliases_for_command(command, [target])
 
 
 class _MainWorkerSignals(QObject):
@@ -352,6 +401,10 @@ class _MainWorkerSignals(QObject):
         object, int, dict, str, arguments=["task", "gen", "statuses", "status_note"]
     )
     audit_failed = pyqtSignal(object, int, str, arguments=["task", "gen", "message"])
+    export_finished = pyqtSignal(
+        object, str, str, arguments=["task", "status_msg", "error_msg"]
+    )
+    restart_finished = pyqtSignal(object, str, arguments=["task", "error_msg"])
 
     def __init__(self) -> None:
         super().__init__()
@@ -594,7 +647,10 @@ class MainWindow(QMainWindow):
         self._backup_service = (
             backup_service
             if backup_service is not None
-            else BackupService(config=self._config)
+            else BackupService(
+                config=self._config,
+                packager=ActionPackager(scripts_dir=scripts_dir),
+            )
         )
         self._scripts_dir = scripts_dir
         self._auditor = (
@@ -612,7 +668,9 @@ class MainWindow(QMainWindow):
         self._worker_pool.setMaxThreadCount(1)
         self._active_tasks: set[_MainWorkerTask] = set()
         self._workspace_generation = 0
+        self._latest_load_generation = 0
         self._workspace_state: WorkspaceState = "saved"
+        self._loading_workspace = False
         self._closing = False
 
         configure_icon_theme()
@@ -801,6 +859,7 @@ class MainWindow(QMainWindow):
             status_bar.addPermanentWidget(self.workspace_state_badge)
             status_bar.messageChanged.connect(self._on_status_message_changed)
         self._set_workspace_state("saved")
+        self._update_button_states()
 
     def _wire_signals(self) -> None:
         self.search_edit.textChanged.connect(self._on_filter_changed)
@@ -870,6 +929,9 @@ class MainWindow(QMainWindow):
     def load_actions(self) -> None:
         self._workspace_generation += 1
         gen = self._workspace_generation
+        self._latest_load_generation = gen
+        self._loading_workspace = True
+        self._update_button_states()
         signals = _MainWorkerSignals()
         signals.load_finished.connect(self._on_load_finished)
         signals.load_failed.connect(self._on_load_failed)
@@ -879,6 +941,10 @@ class MainWindow(QMainWindow):
                 actions = self._backup_service.load_workspace()
                 statuses = self._auditor.audit_actions(actions)
             except (UcaParseError, DisabledStoreError, BackupError) as exc:
+                signals.load_failed.emit(task, gen, str(exc))
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error loading workspace")
                 signals.load_failed.emit(task, gen, str(exc))
                 return
             signals.load_finished.emit(task, gen, actions, statuses)
@@ -894,7 +960,10 @@ class MainWindow(QMainWindow):
     ) -> None:
         if isinstance(task, _MainWorkerTask):
             self._active_tasks.discard(task)
+        if gen == self._latest_load_generation:
+            self._loading_workspace = False
         if gen != self._workspace_generation:
+            self._update_button_states()
             return
         self._model.set_actions(actions, statuses)
         self._update_workspace_summary()
@@ -909,9 +978,13 @@ class MainWindow(QMainWindow):
     def _on_load_failed(self, task: object, gen: int, message: str) -> None:
         if isinstance(task, _MainWorkerTask):
             self._active_tasks.discard(task)
-        if gen != self._workspace_generation or self._closing:
+        if gen == self._latest_load_generation:
+            self._loading_workspace = False
+        self._update_button_states()
+        if gen != self._workspace_generation:
             return
-        self.show_error("Failed to load actions", message)
+        if not self._closing:
+            self.show_error("Failed to load actions", message)
 
     def _selected_visible_rows(self) -> list[int]:
         sel_model = self.table_view.selectionModel()
@@ -928,6 +1001,11 @@ class MainWindow(QMainWindow):
     def _select_visible_row(self, row: int) -> None:
         if 0 <= row < self._model.rowCount():
             self.table_view.selectRow(row)
+
+    def _select_action_id(self, action_id: str) -> None:
+        target_row = self._model.row_for_action_id(action_id)
+        if target_row >= 0:
+            self._select_visible_row(target_row)
 
     def _on_status_message_changed(self, message: str) -> None:
         self.status_count_label.setVisible(not bool(message))
@@ -953,6 +1031,18 @@ class MainWindow(QMainWindow):
         self._refresh_inspector()
 
     def _update_button_states(self) -> None:
+        loading = getattr(self, "_loading_workspace", False)
+        self.add_button.setEnabled(not loading)
+        self.reload_button.setEnabled(not loading)
+        self.table_view.setEnabled(not loading)
+        if loading:
+            self.edit_button.setEnabled(False)
+            self.duplicate_button.setEnabled(False)
+            self.delete_button.setEnabled(False)
+            self.move_up_button.setEnabled(False)
+            self.move_down_button.setEnabled(False)
+            return
+
         rows = self._selected_visible_rows()
         has_selection = bool(rows)
         single_selected = len(rows) == 1
@@ -973,6 +1063,11 @@ class MainWindow(QMainWindow):
             self.move_down_button.setEnabled(
                 single_selected and row < self._model.rowCount() - 1
             )
+
+    def _audit_single_action(self, action: Action) -> None:
+        status = self._auditor.audit_action(action)
+        self._model.update_action_status(action.unique_id, status)
+        self._update_audit_alert(self._model.all_statuses())
 
     def _update_audit_alert(self, statuses: dict[str, DependencyStatus]) -> None:
         issue_count = sum(
@@ -1005,7 +1100,7 @@ class MainWindow(QMainWindow):
     def _on_inspector_anchor_clicked(self, url: QUrl) -> None:
         if url.scheme() != "fix-script":
             return
-        raw_path = urllib.parse.unquote(url.path())
+        raw_path = url.path()
         if raw_path:
             self._on_repair_scripts_requested([Path(raw_path)])
 
@@ -1032,41 +1127,30 @@ class MainWindow(QMainWindow):
         external_match: tuple[Path, list[str]] | None = None
 
         status = self._model.status_for(action.unique_id)
-        if status is not None:
-            for check in status.checks:
-                if check.kind != "script" or not check.resolved_path:
-                    continue
-                resolved = Path(check.resolved_path).resolve(strict=False)
-                if resolved.is_relative_to(managed_root):
-                    if managed_path is None:
-                        managed_path = resolved
-                elif (
-                    external_match is None
-                    and resolved.is_relative_to(home)
-                    and resolved.is_file()
-                ):
-                    external_match = (resolved, [check.target, str(resolved)])
+        if status is None:
+            status = self._auditor.audit_action(action)
 
-        try:
-            tokens = shlex.split(action.command)
-        except ValueError:
-            tokens = action.command.split()
-
-        for raw_tok in tokens:
-            cleaned = _THUNAR_PARAM_RE.sub("", raw_tok).strip()
-            if not cleaned or cleaned.startswith("-"):
+        for check in status.checks:
+            if check.kind != "script" or not check.resolved_path:
                 continue
-            if _is_explicit_path(cleaned):
-                expanded = _expand_token_path(cleaned, home)
-                if expanded.is_relative_to(managed_root):
-                    if managed_path is None:
-                        managed_path = expanded
-                elif (
-                    external_match is None
-                    and expanded.is_relative_to(home)
-                    and expanded.is_file()
-                ):
-                    external_match = (expanded, [cleaned, str(expanded)])
+            try:
+                resolved = Path(check.resolved_path).resolve(strict=False)
+            except OSError:
+                continue
+            if resolved.is_relative_to(managed_root):
+                if managed_path is None:
+                    managed_path = resolved
+            elif (
+                external_match is None
+                and resolved.is_relative_to(home)
+                and resolved.is_file()
+            ):
+                aliases = [
+                    check.target,
+                    str(resolved),
+                    *_raw_aliases_for_token(action.command, check.target),
+                ]
+                external_match = (resolved, aliases)
 
         return managed_path, external_match
 
@@ -1083,26 +1167,70 @@ class MainWindow(QMainWindow):
         try:
             managed_root.mkdir(parents=True, exist_ok=True)
             dest_path = managed_root / source_path.name
-            if dest_path.exists():
-                src_bytes = source_path.read_bytes()
-                if dest_path.read_bytes() != src_bytes:
-                    stem = source_path.stem
-                    suffix = source_path.suffix
-                    idx = 1
-                    while True:
-                        candidate = managed_root / f"{stem}_{idx}{suffix}"
-                        if not candidate.exists():
-                            dest_path = candidate
-                            break
-                        idx += 1
-            shutil.copyfile(source_path, dest_path)
-            os.chmod(dest_path, 0o755)
+            reuse_existing = False
+            if (
+                dest_path.is_file()
+                and not dest_path.is_symlink()
+                and dest_path.read_bytes() == source_path.read_bytes()
+            ):
+                reuse_existing = True
+            elif dest_path.exists() or dest_path.is_symlink():
+                stem = source_path.stem
+                suffix = source_path.suffix
+                idx = 1
+                while True:
+                    candidate = managed_root / f"{stem}_{idx}{suffix}"
+                    if not candidate.exists() and not candidate.is_symlink():
+                        dest_path = candidate
+                        break
+                    idx += 1
+
+            if not reuse_existing:
+                tmp_path: Path | None = None
+                try:
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=managed_root,
+                        prefix=f".tmp_{dest_path.name}_",
+                    )
+                    tmp_path = Path(tmp_name)
+                    os.close(fd)
+                    shutil.copyfile(source_path, tmp_path)
+                    os.chmod(tmp_path, 0o755)
+                    os.replace(tmp_path, dest_path)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+            else:
+                os.chmod(dest_path, 0o755)
         except OSError as exc:
             self.show_error("Import Script Failed", str(exc))
             return
 
-        action.command = _replace_path_token(action.command, aliases, str(dest_path))
+        updated_cmd = action.command
+        explicit_aliases = sorted(
+            dict.fromkeys(
+                alias for alias in aliases if _is_explicit_path(alias) or "/" in alias
+            ),
+            key=len,
+            reverse=True,
+        )
+        for alias in explicit_aliases:
+            updated_cmd = _replace_command_token(updated_cmd, alias, str(dest_path))
+
+        bare_aliases = dict.fromkeys(
+            alias
+            for alias in aliases
+            if not _is_explicit_path(alias) and "/" not in alias
+        )
+        for bare_alias in bare_aliases:
+            updated_cmd = _replace_bare_command_tokens(
+                updated_cmd, bare_alias, str(dest_path)
+            )
+        action.command = updated_cmd
         self._model.update_action(row, action)
+        self._audit_single_action(action)
+        self._select_action_id(action.unique_id)
         self._refresh_inspector()
         self._persist_changes()
 
@@ -1148,6 +1276,8 @@ class MainWindow(QMainWindow):
         self.fix_script_button.setVisible(bool(self._selected_repairable_scripts()))
 
     def _on_action_toggled(self, _row: int) -> None:
+        if getattr(self, "_loading_workspace", False):
+            return
         self._persist_changes()
         self._refresh_inspector()
 
@@ -1156,6 +1286,7 @@ class MainWindow(QMainWindow):
         if created is None:
             return
         new_row = self._model.add_action(created)
+        self._audit_single_action(created)
         if new_row >= 0:
             self._select_visible_row(new_row)
         self._update_workspace_summary()
@@ -1164,6 +1295,8 @@ class MainWindow(QMainWindow):
         self._persist_changes()
 
     def _on_edit_clicked(self) -> None:
+        if getattr(self, "_loading_workspace", False):
+            return
         row = self._selected_visible_row()
         existing = self._model.action_at(row)
         if existing is None:
@@ -1172,6 +1305,8 @@ class MainWindow(QMainWindow):
         if edited is None:
             return
         self._model.update_action(row, edited)
+        self._audit_single_action(edited)
+        self._select_action_id(edited.unique_id)
         self._update_workspace_summary()
         self._refresh_inspector()
         self._update_button_states()
@@ -1192,12 +1327,56 @@ class MainWindow(QMainWindow):
         if duplicated is None:
             return
         new_row = self._model.add_action(duplicated)
+        self._audit_single_action(duplicated)
         if new_row >= 0:
             self._select_visible_row(new_row)
         self._update_workspace_summary()
         self._refresh_inspector()
         self._update_button_states()
         self._persist_changes()
+
+    def _clone_managed_script_for_duplicate(self, existing: Action) -> str:
+        managed_path, _external = self._find_action_script_targets(existing)
+        if managed_path is None or not managed_path.is_file():
+            return existing.command
+
+        stem = managed_path.stem
+        suffix = managed_path.suffix
+        idx = 1
+        while True:
+            cand_name = f"{stem}_copy{suffix}" if idx == 1 else f"{stem}_copy_{idx}{suffix}"
+            dest_path = managed_path.parent / cand_name
+            if not dest_path.exists() and not dest_path.is_symlink():
+                break
+            idx += 1
+
+        try:
+            shutil.copyfile(managed_path, dest_path)
+            os.chmod(dest_path, 0o755)
+        except OSError as exc:
+            self.show_error("Duplicate Script Failed", str(exc))
+            return existing.command
+
+        managed_root = self.managed_scripts_dir.resolve(strict=False)
+        home = self._auditor.home_dir.resolve(strict=False)
+        rel_path = managed_path.relative_to(managed_root).as_posix()
+        aliases = [
+            str(managed_path),
+            f"$HOME/.local/share/thunar-action-hub/scripts/{rel_path}",
+            f"${{HOME}}/.local/share/thunar-action-hub/scripts/{rel_path}",
+            f"~/.local/share/thunar-action-hub/scripts/{rel_path}",
+            f"$XDG_DATA_HOME/thunar-action-hub/scripts/{rel_path}",
+            f"${{XDG_DATA_HOME}}/thunar-action-hub/scripts/{rel_path}",
+        ]
+        if managed_path.is_relative_to(home):
+            home_rel = managed_path.relative_to(home).as_posix()
+            aliases.extend((f"~/{home_rel}", f"$HOME/{home_rel}", f"${{HOME}}/{home_rel}"))
+
+        updated_cmd = existing.command
+        raw_aliases = _raw_aliases_for_command(updated_cmd, aliases)
+        for alias in sorted(dict.fromkeys([*raw_aliases, *aliases]), key=len, reverse=True):
+            updated_cmd = _replace_command_token(updated_cmd, alias, str(dest_path))
+        return _replace_bare_command_tokens(updated_cmd, rel_path, str(dest_path))
 
     def _duplicate_selected_rows(self, rows: Sequence[int]) -> None:
         if len(rows) == 1:
@@ -1213,12 +1392,14 @@ class MainWindow(QMainWindow):
                 existing,
                 unique_id=generate_unique_id(),
                 name=f"{existing.name} (Copy)" if existing.name else "",
+                command=self._clone_managed_script_for_duplicate(existing),
                 action_types=list(existing.action_types),
                 localized_names=dict(existing.localized_names),
                 localized_descriptions=dict(existing.localized_descriptions),
                 extra_elements=list(existing.extra_elements),
             )
             new_row = self._model.add_action(copied)
+            self._audit_single_action(copied)
             if new_row >= 0:
                 added_rows.append(new_row)
         if added_rows:
@@ -1242,6 +1423,7 @@ class MainWindow(QMainWindow):
         if not self.confirm_delete(existing):
             return
         self._model.delete_row(row)
+        self._update_audit_alert(self._model.all_statuses())
         self._update_workspace_summary()
         self._refresh_inspector()
         self._update_button_states()
@@ -1261,6 +1443,7 @@ class MainWindow(QMainWindow):
             return
         for row in sorted(set(rows), reverse=True):
             self._model.delete_row(row)
+        self._update_audit_alert(self._model.all_statuses())
         self._update_workspace_summary()
         self._refresh_inspector()
         self._update_button_states()
@@ -1328,6 +1511,8 @@ class MainWindow(QMainWindow):
         return menu
 
     def _show_table_context_menu(self, pos: QPoint) -> None:
+        if getattr(self, "_loading_workspace", False):
+            return
         clicked_idx = self.table_view.indexAt(pos)
         selected_rows = self._selected_visible_rows()
         if clicked_idx.isValid() and clicked_idx.row() not in selected_rows:
@@ -1402,17 +1587,50 @@ class MainWindow(QMainWindow):
         out_path = Path(chosen)
         if not out_path.name.endswith(".uca.tar.gz"):
             out_path = Path(f"{out_path}.uca.tar.gz")
-        packager = ActionPackager(scripts_dir=self._scripts_dir)
-        try:
-            packager.export_bundle(selected, out_path, bundle_type="selective")
-        except PackageError as exc:
-            self.show_error("Export Failed", str(exc))
-            return
+
+        selected_copy = _clone_actions(selected)
         status_bar = self.statusBar()
         if status_bar is not None:
-            status_bar.showMessage(
-                f"Exported {len(selected)} action(s) to {out_path.name}", 5000
+            status_bar.showMessage("Exporting selected actions...")
+
+        signals = _MainWorkerSignals()
+        signals.export_finished.connect(self._on_batch_export_finished)
+
+        def _work(task: _MainWorkerTask) -> None:
+            try:
+                packager = ActionPackager(scripts_dir=self._scripts_dir)
+                packager.export_bundle(selected_copy, out_path, bundle_type="selective")
+            except PackageError as exc:
+                signals.export_finished.emit(task, "", str(exc))
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error exporting selected actions")
+                signals.export_finished.emit(task, "", str(exc))
+                return
+            signals.export_finished.emit(
+                task,
+                f"Exported {len(selected_copy)} action(s) to {out_path.name}",
+                "",
             )
+
+        self._submit_task(_work, signals)
+
+    def _on_batch_export_finished(
+        self,
+        task: object,
+        status_msg: str,
+        error_msg: str,
+    ) -> None:
+        if isinstance(task, _MainWorkerTask):
+            self._active_tasks.discard(task)
+        if self._closing:
+            return
+        if error_msg:
+            self.show_error("Export Failed", error_msg)
+            return
+        status_bar = self.statusBar()
+        if status_bar is not None and status_msg:
+            status_bar.showMessage(status_msg, 5000)
 
     def _on_move_up_clicked(self) -> None:
         row = self._selected_visible_row()
@@ -1436,18 +1654,60 @@ class MainWindow(QMainWindow):
             if status_bar is not None:
                 status_bar.showMessage("Thunar executable not found on PATH.", 5000)
             return
-        try:
-            subprocess.run(["thunar", "-q"], check=False, timeout=5)
-            subprocess.Popen(
-                ["thunar"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            self.show_error("Restart Thunar Failed", str(exc))
+        if status_bar is not None:
+            status_bar.showMessage("Restarting Thunar...")
+        child_env = _sanitized_desktop_env()
+        signals = _MainWorkerSignals()
+        signals.restart_finished.connect(self._on_restart_thunar_finished)
+
+        def _work(task: _MainWorkerTask) -> None:
+            try:
+                if child_env is not None:
+                    subprocess.run(
+                        ["thunar", "-q"],
+                        check=False,
+                        timeout=5,
+                        env=child_env,
+                    )
+                    _wait_for_thunar_exit()
+                    subprocess.Popen(
+                        ["thunar"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                        env=child_env,
+                    )
+                else:
+                    subprocess.run(["thunar", "-q"], check=False, timeout=5)
+                    _wait_for_thunar_exit()
+                    subprocess.Popen(
+                        ["thunar"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                signals.restart_finished.emit(task, str(exc))
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error restarting Thunar")
+                signals.restart_finished.emit(task, str(exc))
+                return
+            signals.restart_finished.emit(task, "")
+
+        self._submit_task(_work, signals)
+
+    def _on_restart_thunar_finished(self, task: object, error_msg: str) -> None:
+        if isinstance(task, _MainWorkerTask):
+            self._active_tasks.discard(task)
+        if self._closing:
             return
+        if error_msg:
+            self.show_error("Restart Thunar Failed", error_msg)
+            return
+        status_bar = self.statusBar()
         if status_bar is not None:
             status_bar.showMessage("Thunar restarted.", 5000)
 
@@ -1461,6 +1721,9 @@ class MainWindow(QMainWindow):
     def _enqueue_save(self, actions: Sequence[Action], *, force: bool) -> None:
         self._workspace_generation += 1
         gen = self._workspace_generation
+        if getattr(self, "_loading_workspace", False):
+            self._loading_workspace = False
+            self._update_button_states()
         self._set_workspace_state("modified")
         status_bar = self.statusBar()
         if status_bar is not None:
@@ -1476,14 +1739,17 @@ class MainWindow(QMainWindow):
             try:
                 materialized = self._deployer.materialize_bundled_icons(actions_copy)
                 self._backup_service.save_workspace(materialized, force=force)
+                statuses = self._auditor.audit_actions(materialized)
             except ExternalModificationError:
                 signals.save_external_modified.emit(task, gen)
                 return
-            except (AssetDeployError, BackupError) as exc:
+            except (AssetDeployError, BackupError, UcaParseError, DisabledStoreError) as exc:
                 signals.save_failed.emit(task, gen, str(exc))
                 return
-
-            statuses = self._auditor.audit_actions(materialized)
+            except Exception as exc:
+                logger.exception("Unexpected error saving workspace")
+                signals.save_failed.emit(task, gen, str(exc))
+                return
             actions_copy[:] = materialized
             warning = self._backup_service.last_warning
             signals.save_finished.emit(
@@ -1504,6 +1770,8 @@ class MainWindow(QMainWindow):
         statuses: dict[str, DependencyStatus],
         warning: object,
     ) -> None:
+        if isinstance(task, _MainWorkerTask):
+            self._active_tasks.discard(task)
         if gen == self._workspace_generation:
             self._model.sync_action_icons({a.unique_id: a.icon for a in actions})
             self._model.set_statuses(statuses)
@@ -1517,10 +1785,9 @@ class MainWindow(QMainWindow):
             if status_bar is not None:
                 status_bar.showMessage(warn_text if warn_text else "Changes saved", 4000)
 
+    def _on_save_external_modification(self, task: object, gen: int) -> None:
         if isinstance(task, _MainWorkerTask):
             self._active_tasks.discard(task)
-
-    def _on_save_external_modification(self, task: object, gen: int) -> None:
         if gen == self._workspace_generation and not self._closing:
             self._set_workspace_state("external_modification")
             choice = self.prompt_external_modification()
@@ -1535,15 +1802,16 @@ class MainWindow(QMainWindow):
                         "External modification detected; local edits kept unsaved.",
                         5000,
                     )
-        if isinstance(task, _MainWorkerTask):
-            self._active_tasks.discard(task)
 
     def _on_save_failed(self, task: object, gen: int, message: str) -> None:
-        if gen == self._workspace_generation and not self._closing:
-            self.show_error("Save failed", message)
-            self.load_actions()
         if isinstance(task, _MainWorkerTask):
             self._active_tasks.discard(task)
+        if gen == self._workspace_generation and not self._closing:
+            self._set_workspace_state("modified")
+            status_bar = self.statusBar()
+            if status_bar is not None:
+                status_bar.showMessage("Save failed; local changes kept unsaved.", 5000)
+            self.show_error("Save failed", message)
 
     def open_action_editor(
         self,
@@ -1607,7 +1875,12 @@ class MainWindow(QMainWindow):
         signals.audit_failed.connect(self._on_audit_failed)
 
         def _work(task: _MainWorkerTask) -> None:
-            statuses = self._auditor.audit_actions(actions)
+            try:
+                statuses = self._auditor.audit_actions(actions)
+            except Exception as exc:
+                logger.exception("Unexpected error auditing actions")
+                signals.audit_failed.emit(task, gen, str(exc))
+                return
             signals.audit_finished.emit(task, gen, statuses, "")
 
         self._submit_task(_work, signals)
@@ -1621,24 +1894,28 @@ class MainWindow(QMainWindow):
         signals.audit_failed.connect(self._on_audit_failed)
 
         def _work(task: _MainWorkerTask) -> None:
-            repaired_count = 0
-            error_msg: str | None = None
-            for script_path in target_paths:
-                try:
-                    self._deployer.repair_script_permissions(script_path)
-                    repaired_count += 1
-                except AssetDeployError as exc:
-                    error_msg = str(exc)
-                    break
-            statuses = self._auditor.audit_actions(actions)
-            if error_msg is not None:
-                signals.audit_failed.emit(task, gen, error_msg)
-            note = (
-                f"Repaired permissions (+x) on {repaired_count} script(s)"
-                if repaired_count > 0
-                else ""
-            )
-            signals.audit_finished.emit(task, gen, statuses, note)
+            try:
+                repaired_count = 0
+                error_msg: str | None = None
+                for script_path in target_paths:
+                    try:
+                        self._deployer.repair_script_permissions(script_path)
+                        repaired_count += 1
+                    except AssetDeployError as exc:
+                        error_msg = str(exc)
+                        break
+                statuses = self._auditor.audit_actions(actions)
+                if error_msg is not None:
+                    signals.audit_failed.emit(task, gen, error_msg)
+                note = (
+                    f"Repaired permissions (+x) on {repaired_count} script(s)"
+                    if repaired_count > 0
+                    else ""
+                )
+                signals.audit_finished.emit(task, gen, statuses, note)
+            except Exception as exc:
+                logger.exception("Unexpected error repairing script permissions")
+                signals.audit_failed.emit(task, gen, str(exc))
 
         self._submit_task(_work, signals)
 
@@ -1649,6 +1926,8 @@ class MainWindow(QMainWindow):
         statuses: dict[str, DependencyStatus],
         status_note: str,
     ) -> None:
+        if isinstance(task, _MainWorkerTask):
+            self._active_tasks.discard(task)
         if gen == self._workspace_generation:
             self._model.set_statuses(statuses)
             self._update_audit_alert(statuses)
@@ -1656,14 +1935,12 @@ class MainWindow(QMainWindow):
             status_bar = self.statusBar()
             if status_bar is not None and status_note:
                 status_bar.showMessage(status_note, 4000)
-        if isinstance(task, _MainWorkerTask):
-            self._active_tasks.discard(task)
 
     def _on_audit_failed(self, task: object, gen: int, message: str) -> None:
-        if gen == self._workspace_generation and not self._closing:
-            self.show_error("Permission Repair Failed", message)
         if isinstance(task, _MainWorkerTask):
             self._active_tasks.discard(task)
+        if gen == self._workspace_generation and not self._closing:
+            self.show_error("Permission Repair Failed", message)
 
     def _on_transfer_clicked(self) -> None:
         self.wait_for_pending_tasks()
@@ -1671,11 +1948,20 @@ class MainWindow(QMainWindow):
             current_actions=self._model.all_actions(),
             backup_service=self._backup_service,
             config=self._config,
+            packager=ActionPackager(scripts_dir=self._scripts_dir),
             deployer=self._deployer,
             parent=self,
         )
-        dialog.workspace_updated.connect(lambda _actions: self.load_actions())
+        needs_reload = False
+
+        def _mark_dirty(_actions: list[Action]) -> None:
+            nonlocal needs_reload
+            needs_reload = True
+
+        dialog.workspace_updated.connect(_mark_dirty)
         dialog.exec()
+        if needs_reload:
+            self.load_actions()
 
     def _on_settings_clicked(self) -> None:
         self.wait_for_pending_tasks()

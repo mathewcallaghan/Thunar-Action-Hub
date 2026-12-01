@@ -306,3 +306,166 @@ def test_workspace_loads_system_default_uca_and_initializes_user_file_on_save(
         "user-1",
     ]
     assert sys_uca.read_text(encoding="utf-8") == sys_xml
+
+
+def test_failed_save_rollback_does_not_upload_cloud_backup(
+    tmp_path: Path,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cloud_dir = tmp_path / "CloudSync"
+    cloud_dir.mkdir()
+    cfg = ConfigManager(ini_path=xdg_config_home / "cloud_rb.ini")
+    cfg.cloud_backup_dir = cloud_dir
+    cfg.auto_backup_enabled = True
+
+    uca_path = xdg_config_home / "Thunar" / "uca.xml"
+    store = DisabledActionStore()
+    service = BackupService(uca_path=uca_path, disabled_store=store, config=cfg)
+
+    service.save_workspace(
+        [Action(unique_id="1", name="Initial", command="echo 1")],
+        trigger_auto_backup=False,
+    )
+    assert service.list_cloud_backups() == []
+
+    monkeypatch.setattr(
+        store,
+        "save",
+        lambda _records: (_ for _ in ()).throw(DisabledStoreError("disk full")),
+    )
+    with pytest.raises(BackupError):
+        service.save_workspace(
+            [Action(unique_id="2", name="Failed", command="echo 2", enabled=False)]
+        )
+
+    assert service.list_cloud_backups() == []
+
+
+def test_list_cloud_backups_wraps_oserror_and_degrades_auto_backup(
+    tmp_path: Path,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cloud_dir = tmp_path / "UnreadableCloud"
+    cloud_dir.mkdir()
+    cfg = ConfigManager(ini_path=xdg_config_home / "unreadable_cloud.ini")
+    cfg.cloud_backup_dir = cloud_dir
+    cfg.auto_backup_enabled = True
+
+    service = BackupService(config=cfg)
+
+    def _deny_iterdir(self_path: Path) -> object:
+        if self_path == cloud_dir:
+            raise PermissionError("cannot list directory")
+        raise AssertionError(f"Unexpected iterdir on {self_path}")
+
+    monkeypatch.setattr(Path, "iterdir", _deny_iterdir)
+    with pytest.raises(BackupError, match="Failed to list backups"):
+        service.list_cloud_backups(cloud_dir)
+
+    actions = [Action(unique_id="1", name="Test", command="echo 1")]
+    assert service.maybe_auto_backup(actions) is None
+    assert service.last_warning is not None
+    assert "Skipped cloud auto-backup" in service.last_warning
+
+
+def test_backup_service_serializes_concurrent_load_and_save_threads(
+    xdg_config_home: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "concurrent_service.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace([Action(unique_id="0", name="Seed", command="echo 0")])
+
+    def _worker(idx: int) -> None:
+        actions = [
+            Action(unique_id=f"w-{idx}", name=f"Worker {idx}", command=f"echo {idx}", enabled=True),
+            Action(
+                unique_id=f"d-{idx}",
+                name=f"Disabled {idx}",
+                command=f"echo d{idx}",
+                enabled=False,
+            ),
+        ]
+        service.save_workspace(actions, force=True)
+        loaded = service.load_workspace()
+        assert len(loaded) == 2
+        assert loaded[0].unique_id.split("-")[1] == loaded[1].unique_id.split("-")[1]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_worker, range(8)))
+
+
+def test_backup_service_private_modes_in_memory_snapshot_and_bak_preservation(
+    tmp_path: Path,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cloud_dir = tmp_path / "private_cloud"
+    cloud_dir.mkdir()
+    cfg = ConfigManager(ini_path=xdg_config_home / "modes.ini")
+    cfg.cloud_backup_dir = cloud_dir
+    cfg.auto_backup_enabled = True
+    cfg.backup_retention_count = 2
+
+    service = BackupService(config=cfg)
+    service.save_workspace(
+        [
+            Action(unique_id="1", name="One", command="echo 1", enabled=True),
+            Action(unique_id="2", name="Two", command="echo 2", enabled=False),
+        ]
+    )
+
+    assert (service.uca_path.stat().st_mode & 0o777) == 0o600
+    assert (service.disabled_store.path.stat().st_mode & 0o777) == 0o600
+    cloud_snaps = service.list_cloud_backups()
+    assert len(cloud_snaps) == 1
+    assert (cloud_snaps[0].stat().st_mode & 0o777) == 0o600
+
+    # Post-write snapshot uses xml_bytes directly without calling _snapshot_file again.
+    monkeypatch.setattr(
+        "thunar_action_hub.storage.backup_service._snapshot_file",
+        lambda _p: (_ for _ in ()).throw(BackupError("post-write stat failed")),
+    )
+    service.save_workspace(
+        [Action(unique_id="1", name="Updated", command="echo updated", enabled=True)]
+    )
+    assert service.loaded_snapshot is not None
+    assert service.loaded_snapshot.exists is True
+    assert (service.uca_path.with_name("uca.xml.bak").stat().st_mode & 0o777) == 0o600
+
+    # Corrupting uca.xml on disk must not overwrite an existing valid uca.xml.bak.
+    valid_bak_bytes = service.uca_path.with_name("uca.xml.bak").read_bytes()
+    service.uca_path.write_text("<broken", encoding="utf-8")
+    service.save_workspace(
+        [Action(unique_id="3", name="Recovered", command="echo 3", enabled=True)],
+        force=True,
+    )
+    assert service.uca_path.with_name("uca.xml.bak").read_bytes() == valid_bak_bytes
+
+
+def test_backup_pruning_preserves_new_snapshot_under_backward_clock_skew(
+    tmp_path: Path,
+    xdg_config_home: Path,
+) -> None:
+    cloud_dir = tmp_path / "skew_cloud"
+    cloud_dir.mkdir()
+    future_1 = cloud_dir / "uca.backup.20990101-000001-000001.uca.tar.gz"
+    future_2 = cloud_dir / "uca.backup.20990101-000002-000001.uca.tar.gz"
+    future_1.write_bytes(b"old-future-1")
+    future_2.write_bytes(b"old-future-2")
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "skew.ini")
+    cfg.cloud_backup_dir = cloud_dir
+    cfg.backup_retention_count = 2
+    service = BackupService(config=cfg)
+
+    created = service.create_cloud_backup(
+        [Action(unique_id="1", name="Current", command="echo now")]
+    )
+    assert created.exists()
+    remaining = set(service.list_cloud_backups())
+    assert remaining == {future_2, created}
+    assert not future_1.exists()

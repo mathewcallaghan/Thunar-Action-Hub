@@ -18,18 +18,25 @@ fi
 
 ARCH="${ARCH:-$(uname -m)}"
 APPIMAGETOOL_VERSION="1.9.1"
+RUNTIME_VERSION="20251108"
 case "$ARCH" in
-    x86_64) APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0" ;;
-    aarch64) APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158" ;;
+    x86_64)
+        APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+        RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+        ;;
+    aarch64)
+        APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+        RUNTIME_SHA256="00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
+        ;;
     *)
         echo "Error: No pinned SHA-256 checksum configured for architecture '$ARCH'." >&2
         exit 1
         ;;
 esac
 
+TOOLS_DIR="$ROOT_DIR/build/tools"
 APPIMAGETOOL_BIN="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 if [ -z "$APPIMAGETOOL_BIN" ]; then
-    TOOLS_DIR="$ROOT_DIR/build/tools"
     CACHED_TOOL="$TOOLS_DIR/appimagetool-${APPIMAGETOOL_VERSION}-${ARCH}.AppImage"
     if [ ! -x "$CACHED_TOOL" ]; then
         mkdir -p "$TOOLS_DIR"
@@ -40,13 +47,31 @@ if [ -z "$APPIMAGETOOL_BIN" ]; then
                 echo "Error: appimagetool not found and curl is unavailable to fetch it." >&2
                 exit 1
             fi
-            curl -fsSL -o "$CACHED_TOOL" \
+            curl -fsSL -o "${CACHED_TOOL}.tmp" \
                 "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${ARCH}.AppImage"
+            mv "${CACHED_TOOL}.tmp" "$CACHED_TOOL"
         fi
         chmod +x "$CACHED_TOOL"
     fi
     printf '%s  %s\n' "$APPIMAGETOOL_SHA256" "$CACHED_TOOL" | sha256sum -c -
     APPIMAGETOOL_BIN="$CACHED_TOOL"
+fi
+
+RUNTIME_FILE="${APPIMAGE_RUNTIME_FILE:-}"
+if [ -z "$RUNTIME_FILE" ]; then
+    CACHED_RUNTIME="$TOOLS_DIR/runtime-${RUNTIME_VERSION}-${ARCH}"
+    if [ ! -f "$CACHED_RUNTIME" ]; then
+        mkdir -p "$TOOLS_DIR"
+        if ! command -v curl >/dev/null 2>&1; then
+            echo "Error: AppImage runtime not cached and curl is unavailable to fetch it." >&2
+            exit 1
+        fi
+        curl -fsSL -o "${CACHED_RUNTIME}.tmp" \
+            "https://github.com/AppImage/type2-runtime/releases/download/${RUNTIME_VERSION}/runtime-${ARCH}"
+        mv "${CACHED_RUNTIME}.tmp" "$CACHED_RUNTIME"
+    fi
+    printf '%s  %s\n' "$RUNTIME_SHA256" "$CACHED_RUNTIME" | sha256sum -c -
+    RUNTIME_FILE="$CACHED_RUNTIME"
 fi
 
 VERSION="$(python3 -c 'import thunar_action_hub; print(thunar_action_hub.__version__)')"
@@ -67,6 +92,8 @@ python3 -m PyInstaller \
     --collect-submodules thunar_action_hub \
     --collect-data thunar_action_hub \
     --copy-metadata thunar-action-hub \
+    --hidden-import defusedxml.ElementTree \
+    --hidden-import defusedxml.common \
     --distpath "$BUILD_ROOT/pyinstaller-dist" \
     --workpath "$BUILD_ROOT/pyinstaller-work" \
     --specpath "$BUILD_ROOT" \
@@ -123,10 +150,6 @@ resolve_repo_icon() {
 ICON_LARGE="$(resolve_repo_icon "icon-large.svg" || printf '%s\n' "$ROOT_DIR/assets/thunar-action-hub.svg")"
 ICON_SMALL="$(resolve_repo_icon "icon-small.svg" || printf '%s\n' "$ICON_LARGE")"
 
-if [ "$ICON_LARGE" != "$ROOT_DIR/assets/thunar-action-hub.svg" ] && [ -f "$ICON_LARGE" ]; then
-    cp "$ICON_LARGE" "$ROOT_DIR/assets/thunar-action-hub.svg"
-fi
-
 cp "$ICON_LARGE" "$APPDIR/thunar-action-hub.svg"
 cp "$ICON_LARGE" "$APPDIR/.DirIcon"
 cp "$ICON_LARGE" "$APPDIR/usr/share/icons/hicolor/scalable/apps/thunar-action-hub.svg"
@@ -163,7 +186,7 @@ for size, icon in (
         raise SystemExit(f"Failed to save rendered icon: {out_path}")
 ICON_PY
 
-ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL_BIN" "$APPDIR" "$OUTPUT_APPIMAGE"
+ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL_BIN" --runtime-file "$RUNTIME_FILE" "$APPDIR" "$OUTPUT_APPIMAGE"
 chmod +x "$OUTPUT_APPIMAGE"
 
 SMOKE_TMP="$(mktemp -d)"

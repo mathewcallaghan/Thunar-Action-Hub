@@ -150,6 +150,8 @@ class BasicInfoTab(QWidget):
 
     def _filter_icon_grid(self, text: str) -> None:
         needle = text.strip().lower()
+        while self.icon_grid.count() > 0:
+            self.icon_grid.takeAt(0)
         visible_pos = 0
         for key, search_blob in self._icon_catalog:
             btn = self.icon_buttons[key]
@@ -212,7 +214,7 @@ class BasicInfoTab(QWidget):
         return BasicInfoData(
             name=self.name_edit.text().strip(),
             description=self.description_edit.text().strip(),
-            submenu=self.submenu_edit.currentText().strip(),
+            submenu=self.submenu_edit.currentText().strip().rstrip("/"),
             icon=self.icon_edit.text().strip(),
             startup_notify=self.startup_notify_checkbox.isChecked(),
             enabled=self.enabled_checkbox.isChecked(),

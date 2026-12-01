@@ -1,4 +1,3 @@
-import os
 import re
 import shlex
 from collections.abc import Mapping, Sequence
@@ -10,8 +9,14 @@ from PyQt6.QtCore import QAbstractTableModel, QModelIndex, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QFont, QIcon
 from PyQt6.QtWidgets import QApplication, QStyle
 
-from thunar_action_hub.config import get_managed_scripts_dir
-from thunar_action_hub.core.auditor import _is_explicit_path
+from thunar_action_hub.config import expand_user_path_token, get_managed_scripts_dir
+from thunar_action_hub.core.auditor import (
+    _PYTHON_INTERPRETERS,
+    _PYTHON_VALUE_FLAGS,
+    _SHELL_VALUE_FLAGS,
+    _extract_c_payload,
+    _is_explicit_path,
+)
 from thunar_action_hub.core.models import Action, DependencyStatus
 from thunar_action_hub.ui.theme import is_dark_palette, resolve_action_icon, status_colors
 
@@ -36,16 +41,8 @@ def _clone_action(action: Action) -> Action:
 
 
 _THUNAR_PARAM_RE = re.compile(r"%(?:[fFdDnNuU]|%)")
-
-
-def _expand_script_token(token: str, home: Path) -> Path:
-    if token.startswith("~/"):
-        return home / token[2:]
-    if token.startswith("$HOME/"):
-        return home / token[6:]
-    if token.startswith("${HOME}/"):
-        return home / token[8:]
-    return Path(os.path.expandvars(token)).expanduser()
+_SHELL_OPERATOR_TOKEN_RE = re.compile(r"^[;|&<>]+$")
+_DIRECT_INTERPRETERS = frozenset({"bash", "dash", "sh", "zsh", "python", "python3"})
 
 
 def _relative_to_managed(
@@ -53,13 +50,45 @@ def _relative_to_managed(
     managed_roots: Sequence[Path],
 ) -> str | None:
     resolved_candidate = candidate.resolve(strict=False)
+    has_parent_ref = ".." in candidate.parts
     for root in managed_roots:
-        for cand_path, root_path in (
-            (candidate, root),
-            (resolved_candidate, root.resolve(strict=False)),
-        ):
+        pairs = (
+            ((resolved_candidate, root.resolve(strict=False)),)
+            if has_parent_ref
+            else ((candidate, root), (resolved_candidate, root.resolve(strict=False)))
+        )
+        for cand_path, root_path in pairs:
             if cand_path != root_path and cand_path.is_relative_to(root_path):
                 return cand_path.relative_to(root_path).as_posix()
+    return None
+
+
+def _find_script_token_index(tokens: Sequence[str]) -> int | None:
+    if not tokens:
+        return None
+    head = tokens[0]
+    if head not in _DIRECT_INTERPRETERS:
+        return 0
+    rest = tokens[1:]
+    is_python = head in _PYTHON_INTERPRETERS
+    value_flags = _PYTHON_VALUE_FLAGS if is_python else _SHELL_VALUE_FLAGS
+    has_c, _ = _extract_c_payload(rest, value_flags=value_flags)
+    if has_c:
+        return None
+    idx = 0
+    while idx < len(rest):
+        arg = rest[idx]
+        if arg == "--":
+            return 1 + idx + 1 if idx + 1 < len(rest) else None
+        if is_python and arg == "-m":
+            return None
+        if arg in value_flags:
+            idx += 2
+            continue
+        if arg.startswith("-") or (not is_python and arg.startswith("+")):
+            idx += 1
+            continue
+        return 1 + idx
     return None
 
 
@@ -76,33 +105,39 @@ def _format_display_command(command: str, scripts_dir: Path | None = None) -> st
             managed_roots.append(default_portable_root)
 
     try:
-        tokens = shlex.split(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";|&<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
     except ValueError:
         tokens = command.split()
 
-    for idx, raw_tok in enumerate(tokens):
-        cleaned = _THUNAR_PARAM_RE.sub("", raw_tok).strip()
-        if not cleaned or cleaned.startswith("-"):
-            continue
-        if _is_explicit_path(cleaned) or cleaned.startswith(
-            ("$XDG_DATA_HOME/", "${XDG_DATA_HOME}/")
+    if any(_SHELL_OPERATOR_TOKEN_RE.fullmatch(tok) for tok in tokens):
+        return command
+
+    target_idx = _find_script_token_index(tokens)
+    if target_idx is None:
+        return command
+
+    cleaned = _THUNAR_PARAM_RE.sub("", tokens[target_idx]).strip()
+    if not cleaned or cleaned.startswith("-"):
+        return command
+    if _is_explicit_path(cleaned):
+        expanded = expand_user_path_token(cleaned, home)
+        rel = _relative_to_managed(expanded, managed_roots)
+        if rel is not None:
+            parts = [f"🛠️ {rel}", *tokens[target_idx + 1 :]]
+            return " ".join(parts)
+    elif target_idx == 0:
+        candidate = (raw_root / cleaned).resolve(strict=False)
+        resolved_root = raw_root.resolve(strict=False)
+        if (
+            candidate != resolved_root
+            and candidate.is_relative_to(resolved_root)
+            and candidate.is_file()
         ):
-            expanded = _expand_script_token(cleaned, home)
-            rel = _relative_to_managed(expanded, managed_roots)
-            if rel is not None:
-                parts = [f"🛠️ {rel}", *tokens[idx + 1 :]]
-                return " ".join(parts)
-        elif idx == 0:
-            candidate = (raw_root / cleaned).resolve(strict=False)
-            resolved_root = raw_root.resolve(strict=False)
-            if (
-                candidate != resolved_root
-                and candidate.is_relative_to(resolved_root)
-                and candidate.is_file()
-            ):
-                rel = candidate.relative_to(resolved_root).as_posix()
-                parts = [f"🛠️ {rel}", *tokens[idx + 1 :]]
-                return " ".join(parts)
+            rel = candidate.relative_to(resolved_root).as_posix()
+            parts = [f"🛠️ {rel}", *tokens[target_idx + 1 :]]
+            return " ".join(parts)
 
     return command
 
@@ -171,9 +206,15 @@ class ActionTableModel(QAbstractTableModel):
         if not changed_rows:
             return
         if self.is_filtered:
-            self.beginResetModel()
-            self._rebuild_visible_indices()
-            self.endResetModel()
+            new_indices = self._matching_indices()
+            if new_indices == self._visible_indices:
+                top = self.index(min(changed_rows), COL_SUBMENU)
+                bottom = self.index(max(changed_rows), COL_SUBMENU)
+                self.dataChanged.emit(top, bottom, [Qt.ItemDataRole.DisplayRole])
+            else:
+                self.beginResetModel()
+                self._visible_indices = new_indices
+                self.endResetModel()
         else:
             top = self.index(min(changed_rows), COL_SUBMENU)
             bottom = self.index(max(changed_rows), COL_SUBMENU)
@@ -203,6 +244,7 @@ class ActionTableModel(QAbstractTableModel):
         statuses: Mapping[str, DependencyStatus] | None = None,
     ) -> None:
         self.beginResetModel()
+        self._icon_cache.clear()
         self._actions = [_clone_action(a) for a in actions]
         if statuses is not None:
             self._statuses = dict(statuses)
@@ -217,7 +259,11 @@ class ActionTableModel(QAbstractTableModel):
             self.dataChanged.emit(
                 top,
                 bottom,
-                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ForegroundRole],
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.DecorationRole,
+                    Qt.ItemDataRole.ForegroundRole,
+                ],
             )
 
     def set_filter(self, text: str) -> None:
@@ -229,12 +275,11 @@ class ActionTableModel(QAbstractTableModel):
         self._rebuild_visible_indices()
         self.endResetModel()
 
-    def _rebuild_visible_indices(self) -> None:
+    def _matching_indices(self) -> list[int]:
         if not self._filter_text:
-            self._visible_indices = list(range(len(self._actions)))
-            return
+            return list(range(len(self._actions)))
         needle = self._filter_text
-        self._visible_indices = [
+        return [
             idx
             for idx, action in enumerate(self._actions)
             if needle in action.name.lower()
@@ -244,13 +289,47 @@ class ActionTableModel(QAbstractTableModel):
             or needle in action.patterns.lower()
         ]
 
+    def _rebuild_visible_indices(self) -> None:
+        self._visible_indices = self._matching_indices()
+
     def action_at(self, visible_row: int) -> Action | None:
         if 0 <= visible_row < len(self._visible_indices):
             return _clone_action(self._actions[self._visible_indices[visible_row]])
         return None
 
+    def row_for_action_id(self, action_id: str) -> int:
+        for visible_row, master_idx in enumerate(self._visible_indices):
+            if self._actions[master_idx].unique_id == action_id:
+                return visible_row
+        return -1
+
     def status_for(self, action_id: str) -> DependencyStatus | None:
         return self._statuses.get(action_id)
+
+    def all_statuses(self) -> dict[str, DependencyStatus]:
+        return dict(self._statuses)
+
+    def update_action_status(
+        self,
+        action_id: str,
+        status: DependencyStatus | None,
+    ) -> None:
+        if status is None:
+            self._statuses.pop(action_id, None)
+        else:
+            self._statuses[action_id] = status
+        row = self.row_for_action_id(action_id)
+        if row >= 0:
+            idx = self.index(row, COL_STATUS)
+            self.dataChanged.emit(
+                idx,
+                idx,
+                [
+                    Qt.ItemDataRole.DisplayRole,
+                    Qt.ItemDataRole.DecorationRole,
+                    Qt.ItemDataRole.ForegroundRole,
+                ],
+            )
 
     def add_action(self, action: Action) -> int:
         self.beginResetModel()
@@ -266,11 +345,19 @@ class ActionTableModel(QAbstractTableModel):
         if not (0 <= visible_row < len(self._visible_indices)):
             return False
         master_idx = self._visible_indices[visible_row]
+        self._icon_cache.pop(self._actions[master_idx].icon, None)
+        self._icon_cache.pop(updated.icon, None)
         self._actions[master_idx] = _clone_action(updated)
         if self.is_filtered:
-            self.beginResetModel()
-            self._rebuild_visible_indices()
-            self.endResetModel()
+            new_indices = self._matching_indices()
+            if new_indices == self._visible_indices:
+                left = self.index(visible_row, 0)
+                right = self.index(visible_row, self.columnCount() - 1)
+                self.dataChanged.emit(left, right)
+            else:
+                self.beginResetModel()
+                self._visible_indices = new_indices
+                self.endResetModel()
         else:
             left = self.index(visible_row, 0)
             right = self.index(visible_row, self.columnCount() - 1)
@@ -282,6 +369,8 @@ class ActionTableModel(QAbstractTableModel):
         for master_idx, action in enumerate(self._actions):
             updated_icon = icon_by_id.get(action.unique_id)
             if updated_icon is not None and action.icon != updated_icon:
+                self._icon_cache.pop(action.icon, None)
+                self._icon_cache.pop(updated_icon, None)
                 action.icon = updated_icon
                 if master_idx in self._visible_indices:
                     changed_visible.append(self._visible_indices.index(master_idx))
@@ -296,6 +385,7 @@ class ActionTableModel(QAbstractTableModel):
         master_idx = self._visible_indices[visible_row]
         self.beginRemoveRows(QModelIndex(), visible_row, visible_row)
         removed = self._actions.pop(master_idx)
+        self._statuses.pop(removed.unique_id, None)
         self._rebuild_visible_indices()
         self.endRemoveRows()
         return removed

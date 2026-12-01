@@ -8,6 +8,7 @@ from pathlib import Path
 from types import TracebackType
 
 from thunar_action_hub import __version__
+from thunar_action_hub.config import get_xdg_data_home
 from thunar_action_hub.core.auditor import DependencyAuditor
 from thunar_action_hub.core.disabled_store import (
     DisabledActionStore,
@@ -18,7 +19,7 @@ from thunar_action_hub.core.uca_parser import UcaParseError, UcaParser
 
 
 def _get_crash_log_path() -> Path:
-    return Path.home() / ".local" / "share" / "thunar_action_hub" / "tah_crash.log"
+    return get_xdg_data_home() / "thunar-action-hub" / "tah_crash.log"
 
 
 def _write_crash_log(formatted_tb: str) -> Path | None:
@@ -42,10 +43,13 @@ def _show_crash_dialog(
 ) -> None:
     if "PyQt6.QtWidgets" not in sys.modules:
         return
+    from PyQt6.QtCore import QThread
     from PyQt6.QtWidgets import QApplication, QMessageBox
 
     app: object = QApplication.instance()
     if not isinstance(app, QApplication) or app.closingDown():
+        return
+    if QThread.currentThread() != app.thread():
         return
 
     log_note = f"\n\nCrash log saved to:\n{log_path}" if log_path is not None else ""

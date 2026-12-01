@@ -103,7 +103,7 @@ def test_cli_subprocess_invocation_needs_no_display(
 
 def test_global_exception_hook_logs_crash_and_shows_dialog(
     qapp: QApplication,
-    tmp_home: Path,
+    xdg_data_home: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -113,7 +113,7 @@ def test_global_exception_hook_logs_crash_and_shows_dialog(
     global_exception_hook(KeyboardInterrupt, KeyboardInterrupt(), None)
     assert kb_calls == [KeyboardInterrupt]
 
-    crash_log = tmp_home / ".local" / "share" / "thunar_action_hub" / "tah_crash.log"
+    crash_log = xdg_data_home / "thunar-action-hub" / "tah_crash.log"
     assert not crash_log.exists()
 
     dialogs: list[tuple[QMessageBox.Icon, str, str]] = []
@@ -152,6 +152,16 @@ def test_global_exception_hook_logs_crash_and_shows_dialog(
     global_exception_hook(ValueError, ValueError("disk ro"), None)
     assert len(dialogs) == 2
     assert "ValueError: disk ro" in dialogs[1][2]
+
+    import threading
+
+    worker_exc = RuntimeError("worker crash")
+    thread = threading.Thread(
+        target=lambda: global_exception_hook(RuntimeError, worker_exc, None)
+    )
+    thread.start()
+    thread.join(timeout=2.0)
+    assert len(dialogs) == 2
 
 
 def test_launch_gui_configures_linux_env_and_display_name(

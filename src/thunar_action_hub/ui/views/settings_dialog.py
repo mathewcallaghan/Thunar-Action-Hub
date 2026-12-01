@@ -44,7 +44,7 @@ class SettingsDialog(QDialog):
         dir_row.addWidget(self.browse_dir_btn)
 
         self.auto_backup_checkbox = QCheckBox(
-            "Automatically create a cloud snapshot before first edit per session",
+            "Automatically create a cloud snapshot on workspace save",
             self,
         )
 

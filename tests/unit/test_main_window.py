@@ -1,5 +1,6 @@
 import os
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from thunar_action_hub.storage.backup_service import BackupError, BackupService
 from thunar_action_hub.storage.deployer import AssetDeployError
 from thunar_action_hub.storage.packager import ActionPackager
 from thunar_action_hub.ui.models.action_table_model import COL_ENABLED, COL_STATUS
+from thunar_action_hub.ui.theme import is_dark_palette, status_colors
 from thunar_action_hub.ui.views.about_dialog import AboutDialog
 from thunar_action_hub.ui.views.action_editor_dialog import ActionEditorDialog
 from thunar_action_hub.ui.views.main_window import MainWindow
@@ -347,6 +349,9 @@ def test_main_window_surfaces_load_and_save_errors(
     win.model.setData(idx, Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
     win.wait_for_pending_tasks()
     assert ("Save failed", "disk write error") in errors
+    assert win.workspace_state == "modified"
+    assert win.save_changes_button.isEnabled()
+    assert win.model.all_actions()[0].enabled is False
 
     monkeypatch.setattr(
         win.backup_service,
@@ -473,6 +478,9 @@ def test_script_editor_dialog_creates_validates_and_edits_managed_scripts(
     # Switching to Python template updates shebang.
     dlg.template_combo.setCurrentIndex(1)
     assert dlg.editor.toPlainText().startswith("#!/usr/bin/env python3")
+
+    expected_err = status_colors(dark=is_dark_palette(dlg))["missing"].name()
+    assert expected_err in dlg.validation_label.styleSheet()
 
     # Rejects unsafe traversal names.
     dlg.filename_edit.setText("../evil.sh")
@@ -635,7 +643,13 @@ def test_restart_thunar_button_invokes_thunar_quit_safely(
         ) -> None:
             events.append(("popen", list(cmd), start_new_session))
 
+    wait_calls: list[int] = []
+    monkeypatch.delenv("TAH_ORIG_LD_LIBRARY_PATH", raising=False)
     monkeypatch.setattr("thunar_action_hub.ui.views.main_window.shutil.which", lambda _n: None)
+    monkeypatch.setattr(
+        "thunar_action_hub.ui.views.main_window._wait_for_thunar_exit",
+        lambda: wait_calls.append(len(events)) or True,
+    )
     monkeypatch.setattr(
         "thunar_action_hub.ui.views.main_window.subprocess.run",
         _fake_run,
@@ -646,6 +660,7 @@ def test_restart_thunar_button_invokes_thunar_quit_safely(
     )
     win.restart_thunar_action.trigger()
     assert events == []
+    assert wait_calls == []
     bar = win.statusBar()
     assert bar is not None
     assert "not found" in bar.currentMessage().lower()
@@ -655,12 +670,145 @@ def test_restart_thunar_button_invokes_thunar_quit_safely(
         lambda _n: "/usr/bin/thunar",
     )
     win.restart_thunar_action.trigger()
+    win.wait_for_pending_tasks()
     assert events == [
         ("run", ["thunar", "-q"], False),
         ("popen", ["thunar"], True),
     ]
+    assert wait_calls == [1]
     assert bar.currentMessage() == "Thunar restarted."
+
+    # Verify AppImage environment sanitization when TAH_ORIG_LD_LIBRARY_PATH is present.
+    seen_envs: list[dict[str, str] | None] = []
+
+    def _env_run(
+        _cmd: list[str],
+        *,
+        check: bool = False,
+        timeout: int | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        seen_envs.append(env)
+        return subprocess.CompletedProcess([], 0)
+
+    class _EnvPopen:
+        def __init__(
+            self,
+            _cmd: list[str],
+            *,
+            env: dict[str, str] | None = None,
+            **_kwargs: object,
+        ) -> None:
+            seen_envs.append(env)
+
+    monkeypatch.setattr("thunar_action_hub.ui.views.main_window.subprocess.run", _env_run)
+    monkeypatch.setattr("thunar_action_hub.ui.views.main_window.subprocess.Popen", _EnvPopen)
+    monkeypatch.setenv("TAH_ORIG_LD_LIBRARY_PATH", "/usr/lib/host")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/AppDir/usr/lib")
+    monkeypatch.setenv("GIO_MODULE_DIR", "")
+    monkeypatch.setenv("GIO_EXTRA_MODULES", "")
+    monkeypatch.setenv("QT_NO_XDG_DESKTOP_PORTAL", "1")
+
+    win.restart_thunar_action.trigger()
+    win.wait_for_pending_tasks()
+    assert len(seen_envs) == 2
+    for child_env in seen_envs:
+        assert child_env is not None
+        assert child_env.get("LD_LIBRARY_PATH") == "/usr/lib/host"
+        assert "TAH_ORIG_LD_LIBRARY_PATH" not in child_env
+        assert "GIO_MODULE_DIR" not in child_env
+        assert "GIO_EXTRA_MODULES" not in child_env
+        assert "QT_NO_XDG_DESKTOP_PORTAL" not in child_env
+
+    # Empty original LD_LIBRARY_PATH removes LD_LIBRARY_PATH override completely.
+    seen_envs.clear()
+    monkeypatch.setenv("TAH_ORIG_LD_LIBRARY_PATH", "")
+    win.restart_thunar_action.trigger()
+    win.wait_for_pending_tasks()
+    assert seen_envs[0] is not None and "LD_LIBRARY_PATH" not in seen_envs[0]
+
+    # Subprocess failure surfaces cleanly via show_error.
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(win, "show_error", lambda t, m: errors.append((t, m)))
+    monkeypatch.setattr(
+        "thunar_action_hub.ui.views.main_window.subprocess.run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("dbus timeout")),
+    )
+    win.restart_thunar_action.trigger()
+    win.wait_for_pending_tasks()
+    assert errors == [("Restart Thunar Failed", "dbus timeout")]
     win.close()
+
+
+def test_wait_for_thunar_exit_polls_proc_and_handles_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from thunar_action_hub.ui.views.main_window import (
+        _is_thunar_running,
+        _wait_for_thunar_exit,
+    )
+
+    missing_proc = tmp_path / "missing_proc"
+    assert _is_thunar_running(missing_proc) is False
+    assert _wait_for_thunar_exit(proc_root=missing_proc) is True
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    (proc_root / "self").mkdir()
+
+    hub_pid = proc_root / "101"
+    hub_pid.mkdir()
+    (hub_pid / "cmdline").write_bytes(b"/usr/bin/thunar-action-hub\x00")
+
+    zombie_pid = proc_root / "102"
+    zombie_pid.mkdir()
+    (zombie_pid / "cmdline").write_bytes(b"")
+
+    assert _is_thunar_running(proc_root) is False
+    assert _wait_for_thunar_exit(proc_root=proc_root) is True
+
+    thunar_pid = proc_root / "202"
+    thunar_pid.mkdir()
+    (thunar_pid / "cmdline").write_bytes(b"/usr/bin/thunar\x00--daemon\x00")
+    assert _is_thunar_running(proc_root) is True
+
+    # Different UID processes must be ignored.
+    real_stat = Path.stat
+
+    class _FakeStat:
+        def __init__(self, uid: int) -> None:
+            self.st_uid = uid
+
+    monkeypatch.setattr(Path, "stat", lambda _self: _FakeStat(os.getuid() + 1))
+    assert _is_thunar_running(proc_root) is False
+    monkeypatch.setattr(Path, "stat", real_stat)
+
+    # Polls until the thunar process exits.
+    sleep_calls = 0
+
+    def _fake_sleep(_dt: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 2:
+            (thunar_pid / "cmdline").unlink()
+
+    monkeypatch.setattr("thunar_action_hub.ui.views.main_window.time.sleep", _fake_sleep)
+    assert _wait_for_thunar_exit(timeout_s=1.0, poll_interval_s=0.01, proc_root=proc_root) is True
+    assert sleep_calls == 2
+
+    # Timeout returns False cleanly if thunar never exits.
+    (thunar_pid / "cmdline").write_bytes(b"thunar\x00")
+    fake_clock = [0.0]
+
+    def _fake_monotonic() -> float:
+        val = fake_clock[0]
+        fake_clock[0] += 0.03
+        return val
+
+    monkeypatch.setattr("thunar_action_hub.ui.views.main_window.time.monotonic", _fake_monotonic)
+    monkeypatch.setattr("thunar_action_hub.ui.views.main_window.time.sleep", lambda _dt: None)
+    assert _wait_for_thunar_exit(timeout_s=0.05, poll_interval_s=0.01, proc_root=proc_root) is False
 
 
 def test_options_menu_wires_settings_transfer_restart_and_about(
@@ -867,6 +1015,7 @@ def test_context_menu_batch_submenu_toggle_export_and_multi_actions(
     export_target = tmp_path / "batch_export"
     monkeypatch.setattr(win, "_choose_batch_export_path", lambda: str(export_target))
     multi_labels["📦 Export Selected to Archive..."].trigger()
+    win.wait_for_pending_tasks()
     archive_path = tmp_path / "batch_export.uca.tar.gz"
     assert archive_path.is_file()
     loaded = ActionPackager().inspect_archive(archive_path)
@@ -970,4 +1119,614 @@ def test_editing_existing_managed_script_triggers_workspace_save_and_backup(
     assert len(local_snaps) == 1
     loaded_local = ActionPackager().inspect_archive(local_snaps[0])
     assert loaded_local.script_payloads["scripts/managed_tool"] == updated_payload.encode("utf-8")
+    win.close()
+
+
+def test_main_window_passes_scripts_dir_to_transfer_dialog(
+    qapp: QApplication,
+    tmp_path: Path,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    custom_scripts = tmp_path / "custom_scripts"
+    custom_scripts.mkdir()
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_custom_scripts.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace([])
+
+    win = MainWindow(backup_service=service, config=cfg, scripts_dir=custom_scripts)
+    win.wait_for_pending_tasks()
+
+    seen_dirs: list[Path] = []
+    monkeypatch.setattr(
+        DataTransferDialog,
+        "exec",
+        lambda self_dlg: seen_dirs.append(self_dlg._packager.scripts_dir) or 0,
+    )
+    win.transfer_action.trigger()
+    assert seen_dirs == [custom_scripts]
+    win.close()
+
+
+def test_inspector_fix_script_preserves_percent_and_hash_in_path(
+    qapp: QApplication,
+    tmp_home: Path,
+    xdg_config_home: Path,
+) -> None:
+    assert qapp is not None
+    bin_dir = tmp_home / "bin"
+    bin_dir.mkdir(parents=True)
+    special_script = bin_dir / "fix%20me#1.sh"
+    special_script.write_text("#!/bin/sh\necho special\n", encoding="utf-8")
+    special_script.chmod(0o644)
+
+    win, _cfg = _make_window(
+        xdg_config_home,
+        [Action(unique_id="1", name="Special", command=f'"{special_script}" %f')],
+    )
+    win.table_view.selectRow(0)
+    encoded = urllib.parse.quote(str(special_script), safe="/")
+    win._on_inspector_anchor_clicked(QUrl(f"fix-script:{encoded}"))
+    win.wait_for_pending_tasks()
+    assert os.access(special_script, os.X_OK)
+    win.close()
+
+
+def test_import_external_script_quotes_managed_path_with_spaces(
+    qapp: QApplication,
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_config_home: Path,
+) -> None:
+    assert qapp is not None
+    ext_bin = tmp_home / "bin"
+    ext_bin.mkdir(parents=True)
+    ext_script = ext_bin / "wm"
+    ext_script.write_text("#!/bin/sh\necho wm\n", encoding="utf-8")
+    ext_script.chmod(0o755)
+
+    spaced_scripts = tmp_path / "my scripts dir"
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_spaced.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace([Action(unique_id="1", name="WM", command="~/bin/wm %F")])
+
+    win = MainWindow(backup_service=service, config=cfg, scripts_dir=spaced_scripts)
+    win.wait_for_pending_tasks()
+    win.show()
+    win.table_view.selectRow(0)
+    assert win.import_script_button.isVisible()
+
+    win.import_script_button.click()
+    win.wait_for_pending_tasks()
+
+    expected_dest = spaced_scripts / "wm"
+    assert expected_dest.is_file()
+    assert win.model.all_actions()[0].command == f"'{expected_dest}' %F"
+    win.close()
+
+
+def test_import_external_script_handles_backslash_escaped_spaces(
+    qapp: QApplication,
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_config_home: Path,
+) -> None:
+    assert qapp is not None
+    ext_dir = tmp_home / "my scripts"
+    ext_dir.mkdir(parents=True)
+    ext_script = ext_dir / "wm tool"
+    ext_script.write_text("#!/bin/sh\necho wm\n", encoding="utf-8")
+    ext_script.chmod(0o755)
+
+    managed_scripts = tmp_path / "managed_scripts"
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_escaped.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace(
+        [Action(unique_id="1", name="Escaped", command=r"~/my\ scripts/wm\ tool %F")]
+    )
+
+    win = MainWindow(backup_service=service, config=cfg, scripts_dir=managed_scripts)
+    win.wait_for_pending_tasks()
+    win.show()
+    win.table_view.selectRow(0)
+    assert win.import_script_button.isVisible()
+
+    win.import_script_button.click()
+    win.wait_for_pending_tasks()
+
+    expected_dest = managed_scripts / "wm tool"
+    assert expected_dest.is_file()
+    assert win.model.all_actions()[0].command == f"'{expected_dest}' %F"
+    win.close()
+
+
+def test_main_window_row_buttons_start_disabled_before_load_completes(
+    qapp: QApplication,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_init_buttons.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace([Action(unique_id="1", name="One", command="echo 1")])
+
+    monkeypatch.setattr(MainWindow, "load_actions", lambda _self: None)
+    win = MainWindow(backup_service=service, config=cfg)
+
+    assert not win.edit_button.isEnabled()
+    assert not win.duplicate_button.isEnabled()
+    assert not win.delete_button.isEnabled()
+    assert not win.move_up_button.isEnabled()
+    assert not win.move_down_button.isEnabled()
+    win.close()
+
+
+def test_main_window_forwards_scripts_dir_to_backup_service_and_handles_uca_parse_error(
+    qapp: QApplication,
+    tmp_path: Path,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    custom_scripts = tmp_path / "custom_scripts"
+    custom_scripts.mkdir()
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_stage3.ini")
+
+    win = MainWindow(config=cfg, scripts_dir=custom_scripts)
+    win.wait_for_pending_tasks()
+    assert win.backup_service._packager.scripts_dir == custom_scripts
+
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(win, "show_error", lambda t, m: errors.append((t, m)))
+
+    win._enqueue_save(
+        [Action(unique_id="bad-1", name="Bad Extra", command="echo 1", extra_elements=["<bad>"])],
+        force=False,
+    )
+    assert win.wait_for_pending_tasks(timeout_ms=2000)
+    assert any(t == "Save failed" and "Malformed extra XML" in m for t, m in errors)
+    win.close()
+
+
+def test_main_window_disables_add_and_reload_while_loading(
+    qapp: QApplication,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    import threading
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_loading_gate.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace([Action(unique_id="1", name="One", command="echo 1")])
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_load = service.load_workspace
+
+    def _blocking_load() -> list[Action]:
+        entered.set()
+        release.wait(timeout=2.0)
+        return real_load()
+
+    monkeypatch.setattr(service, "load_workspace", _blocking_load)
+    win = MainWindow(backup_service=service, config=cfg)
+    assert entered.wait(timeout=2.0)
+    assert not win.add_button.isEnabled()
+    assert not win.reload_button.isEnabled()
+
+    release.set()
+    win.wait_for_pending_tasks()
+    assert win.add_button.isEnabled()
+    assert win.reload_button.isEnabled()
+    win.close()
+
+
+def test_edit_action_preserves_selection_under_active_filter(
+    qapp: QApplication,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    win, _cfg = _make_window(
+        xdg_config_home,
+        [
+            Action(unique_id="1", name="Alpha", command="echo a"),
+            Action(unique_id="2", name="Beta", command="echo b"),
+        ],
+    )
+    win.show()
+    win.search_edit.setText("alpha")
+    assert win.model.rowCount() == 1
+
+    win.table_view.selectRow(0)
+    assert win._selected_visible_row() == 0
+    assert "Alpha" in win.inspector_text.toPlainText()
+
+    monkeypatch.setattr(
+        win,
+        "open_action_editor",
+        lambda existing, duplicate_mode=False: Action(
+            unique_id=existing.unique_id,
+            name="Alpha Renamed",
+            command=existing.command,
+        ),
+    )
+    win.edit_button.click()
+    win.wait_for_pending_tasks()
+
+    assert win.model.rowCount() == 1
+    assert win._selected_visible_row() == 0
+    assert "Alpha Renamed" in win.inspector_text.toPlainText()
+    assert win.edit_button.isEnabled()
+    win.close()
+
+
+def test_main_window_worker_unexpected_exception_recovers_ui_state(
+    qapp: QApplication,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    win, _cfg = _make_window(
+        xdg_config_home,
+        [Action(unique_id="1", name="One", command="echo 1")],
+    )
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(win, "show_error", lambda t, m: errors.append((t, m)))
+
+    monkeypatch.setattr(
+        win.backup_service,
+        "load_workspace",
+        lambda: (_ for _ in ()).throw(RuntimeError("unexpected load boom")),
+    )
+    win.load_actions()
+    assert win.wait_for_pending_tasks(timeout_ms=2000)
+    assert win.add_button.isEnabled()
+    assert win.reload_button.isEnabled()
+    assert ("Failed to load actions", "unexpected load boom") in errors
+
+    monkeypatch.setattr(
+        win.backup_service,
+        "save_workspace",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("unexpected save boom")),
+    )
+    win._enqueue_save(win.model.all_actions(), force=False)
+    assert win.wait_for_pending_tasks(timeout_ms=2000)
+    assert ("Save failed", "unexpected save boom") in errors
+    win.close()
+
+
+def test_import_script_updates_status_even_if_save_is_cancelled_on_external_mod(
+    qapp: QApplication,
+    tmp_home: Path,
+    xdg_config_home: Path,
+    xdg_data_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    ext_bin = tmp_home / "bin"
+    ext_bin.mkdir(parents=True)
+    ext_script = ext_bin / "ext_tool"
+    ext_script.write_text("#!/bin/sh\necho ext\n", encoding="utf-8")
+    ext_script.chmod(0o755)
+
+    win, _cfg = _make_window(
+        xdg_config_home,
+        [Action(unique_id="1", name="Ext", command="~/bin/ext_tool %F")],
+    )
+    win.show()
+    win.table_view.selectRow(0)
+    assert win.import_script_button.isVisible()
+
+    # Simulate external modification before importing script, and user cancels overwrite.
+    win.backup_service.uca_path.write_text(
+        UcaParser().serialize([Action(unique_id="99", name="Other", command="ls")]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(win, "prompt_external_modification", lambda: "cancel")
+
+    win.import_script_button.click()
+    assert win.wait_for_pending_tasks(timeout_ms=2000)
+
+    managed_dest = xdg_data_home / "thunar-action-hub" / "scripts" / "ext_tool"
+    assert managed_dest.is_file()
+    assert not win.import_script_button.isVisible()
+    assert "[managed]" in win.inspector_text.toPlainText()
+    assert "[external (unbundled)]" not in win.inspector_text.toPlainText()
+    win.close()
+
+
+def test_import_script_avoids_existing_directory_collision(
+    qapp: QApplication,
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_config_home: Path,
+) -> None:
+    assert qapp is not None
+    ext_bin = tmp_home / "bin"
+    ext_bin.mkdir(parents=True)
+    ext_script = ext_bin / "helper"
+    ext_script.write_text("#!/bin/sh\necho helper\n", encoding="utf-8")
+    ext_script.chmod(0o755)
+
+    managed_scripts = tmp_path / "managed_scripts"
+    (managed_scripts / "helper").mkdir(parents=True)
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_dir_collision.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace([Action(unique_id="1", name="Helper", command="~/bin/helper %F")])
+
+    win = MainWindow(backup_service=service, config=cfg, scripts_dir=managed_scripts)
+    win.wait_for_pending_tasks()
+    win.show()
+    win.table_view.selectRow(0)
+    assert win.import_script_button.isVisible()
+
+    win.import_script_button.click()
+    win.wait_for_pending_tasks()
+
+    expected_dest = managed_scripts / "helper_1"
+    assert expected_dest.is_file() and os.access(expected_dest, os.X_OK)
+    assert (managed_scripts / "helper").is_dir()
+    assert win.model.all_actions()[0].command == f"{expected_dest} %F"
+    win.close()
+
+
+def test_multi_row_duplicate_copies_managed_script_and_batch_export_surfaces_errors(
+    qapp: QApplication,
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    local_share = tmp_home / ".local" / "share"
+    monkeypatch.setenv("XDG_DATA_HOME", str(local_share))
+    scripts_dir = local_share / "thunar-action-hub" / "scripts"
+    scripts_dir.mkdir(parents=True)
+    orig_script = scripts_dir / "tool.sh"
+    orig_script.write_text("#!/bin/sh\necho original\n", encoding="utf-8")
+    orig_script.chmod(0o755)
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_multi_dup.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace(
+        [
+            Action(
+                unique_id="1",
+                name="Managed",
+                command="~/.local/share/thunar-action-hub/scripts/tool.sh %F",
+            ),
+            Action(unique_id="2", name="Plain", command="echo plain %F"),
+        ]
+    )
+
+    win = MainWindow(backup_service=service, config=cfg, scripts_dir=scripts_dir)
+    win.wait_for_pending_tasks()
+
+    win._duplicate_selected_rows([0, 1])
+    win.wait_for_pending_tasks()
+
+    actions = win.model.all_actions()
+    assert len(actions) == 4
+    copy_script = scripts_dir / "tool_copy.sh"
+    assert copy_script.is_file() and os.access(copy_script, os.X_OK)
+    assert copy_script.read_text(encoding="utf-8") == "#!/bin/sh\necho original\n"
+    assert actions[0].command == "~/.local/share/thunar-action-hub/scripts/tool.sh %F"
+    assert actions[2].command == f"{copy_script} %F"
+    assert actions[3].command == "echo plain %F"
+
+    errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(win, "show_error", lambda t, m: errors.append((t, m)))
+    monkeypatch.setattr(win, "_choose_batch_export_path", lambda: str(tmp_path / "fail_export"))
+    from thunar_action_hub.storage.packager import PackageError
+
+    monkeypatch.setattr(
+        "thunar_action_hub.ui.views.main_window.ActionPackager.export_bundle",
+        lambda *_a, **_kw: (_ for _ in ()).throw(PackageError("disk full")),
+    )
+    win._on_batch_export_clicked([0, 1])
+    win.wait_for_pending_tasks()
+    assert ("Export Failed", "disk full") in errors
+    win.close()
+
+
+def test_import_external_bare_script_rewrites_command_position_only(
+    qapp: QApplication,
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_config_home: Path,
+) -> None:
+    assert qapp is not None
+    ext_bin = tmp_home / "bin"
+    ext_bin.mkdir(parents=True)
+    ext_script = ext_bin / "watermark"
+    ext_script.write_text("#!/bin/sh\necho wm\n", encoding="utf-8")
+    ext_script.chmod(0o755)
+    ext_nested = ext_bin / "resize_ext"
+    ext_nested.write_text("#!/bin/sh\necho resize\n", encoding="utf-8")
+    ext_nested.chmod(0o755)
+
+    managed_scripts = tmp_path / "managed_scripts"
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_bare_import.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace(
+        [
+            Action(
+                unique_id="1",
+                name="WM Bare",
+                command="watermark %F && echo watermark",
+            ),
+            Action(
+                unique_id="2",
+                name="Resize Nested",
+                command='bash -c "resize_ext %f && echo resize_ext"',
+            ),
+        ]
+    )
+
+    win = MainWindow(backup_service=service, config=cfg, scripts_dir=managed_scripts)
+    win.wait_for_pending_tasks()
+    win.show()
+
+    expected_dest = managed_scripts / "watermark"
+    expected_nested = managed_scripts / "resize_ext"
+
+    win.table_view.selectRow(0)
+    assert win.import_script_button.isVisible()
+    win.import_script_button.click()
+    win.wait_for_pending_tasks()
+
+    assert expected_dest.is_file() and os.access(expected_dest, os.X_OK)
+    assert win.model.all_actions()[0].command == f"{expected_dest} %F && echo watermark"
+
+    win.table_view.selectRow(1)
+    assert win.import_script_button.isVisible()
+    win.import_script_button.click()
+    win.wait_for_pending_tasks()
+
+    assert expected_nested.is_file() and os.access(expected_nested, os.X_OK)
+    assert (
+        win.model.all_actions()[1].command
+        == f'bash -c "{expected_nested} %f && echo resize_ext"'
+    )
+    win.close()
+
+
+def test_main_window_disables_table_during_load_and_does_not_wedge_on_superseded_load(
+    qapp: QApplication,
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    import threading
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_load_lock.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace([Action(unique_id="1", name="One", command="echo 1")])
+
+    win = MainWindow(backup_service=service, config=cfg)
+    win.wait_for_pending_tasks()
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_load = service.load_workspace
+
+    def _blocking_load() -> list[Action]:
+        entered.set()
+        release.wait(timeout=2.0)
+        return real_load()
+
+    monkeypatch.setattr(service, "load_workspace", _blocking_load)
+    win.load_actions()
+    assert entered.wait(timeout=2.0)
+
+    assert not win.table_view.isEnabled()
+    assert not win.add_button.isEnabled()
+    assert not win.reload_button.isEnabled()
+
+    # UI event handlers must ignore mutations while workspace is loading.
+    gen_during_load = win._workspace_generation
+    win._on_action_toggled(0)
+    win._on_edit_clicked()
+    assert win._workspace_generation == gen_during_load
+
+    # Even if a save supersedes the in-flight load, the UI must not remain wedged.
+    win._enqueue_save([Action(unique_id="2", name="Newer", command="echo 2")], force=True)
+    release.set()
+    assert win.wait_for_pending_tasks(timeout_ms=2000)
+
+    assert not win._loading_workspace
+    assert win.table_view.isEnabled()
+    assert win.add_button.isEnabled()
+    assert win.reload_button.isEnabled()
+    assert [a.unique_id for a in win.model.all_actions()] == ["1"]
+    assert [a.unique_id for a in service.load_workspace()] == ["2"]
+    win.close()
+
+
+def test_import_script_button_not_visible_for_data_files(
+    qapp: QApplication,
+    tmp_home: Path,
+    xdg_config_home: Path,
+) -> None:
+    assert qapp is not None
+    docs_dir = tmp_home / "Documents"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    template = docs_dir / "template.txt"
+    template.write_text("Hello template", encoding="utf-8")
+
+    pics_dir = tmp_home / "Pictures"
+    pics_dir.mkdir(parents=True, exist_ok=True)
+    sample_img = pics_dir / "sample.png"
+    sample_img.write_bytes(b"PNG_DATA")
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_data_files.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace(
+        [
+            Action(unique_id="1", name="Copy Data", command=f"cp %f {template}"),
+            Action(unique_id="2", name="View Image", command=f"echo %f {sample_img}"),
+        ]
+    )
+
+    win = MainWindow(backup_service=service, config=cfg)
+    win.wait_for_pending_tasks()
+    win.show()
+
+    win.table_view.selectRow(0)
+    assert not win.import_script_button.isVisible()
+
+    win.table_view.selectRow(1)
+    assert not win.import_script_button.isVisible()
+    win.close()
+
+
+def test_import_script_avoids_symlink_overwrite_and_writes_atomically(
+    qapp: QApplication,
+    tmp_path: Path,
+    tmp_home: Path,
+    xdg_config_home: Path,
+) -> None:
+    assert qapp is not None
+    ext_bin = tmp_home / "bin"
+    ext_bin.mkdir(parents=True, exist_ok=True)
+    source_script = ext_bin / "link_tool.sh"
+    source_script.write_text("#!/bin/sh\necho payload\n", encoding="utf-8")
+    source_script.chmod(0o755)
+
+    outside_target = tmp_path / "outside_target.txt"
+    outside_target.write_text("#!/bin/sh\necho payload\n", encoding="utf-8")
+    outside_target.chmod(0o644)
+
+    managed_scripts = tmp_path / "managed_scripts"
+    managed_scripts.mkdir(parents=True, exist_ok=True)
+    symlink_file = managed_scripts / "link_tool.sh"
+    symlink_file.symlink_to(outside_target)
+
+    cfg = ConfigManager(ini_path=xdg_config_home / "hub_symlink_import.ini")
+    service = BackupService(config=cfg)
+    service.save_workspace(
+        [Action(unique_id="1", name="Link Action", command="~/bin/link_tool.sh %F")]
+    )
+
+    win = MainWindow(backup_service=service, config=cfg, scripts_dir=managed_scripts)
+    win.wait_for_pending_tasks()
+    win.show()
+    win.table_view.selectRow(0)
+    assert win.import_script_button.isVisible()
+
+    win.import_script_button.click()
+    win.wait_for_pending_tasks()
+
+    assert outside_target.read_text(encoding="utf-8") == "#!/bin/sh\necho payload\n"
+    assert (outside_target.stat().st_mode & 0o777) == 0o644
+    assert symlink_file.is_symlink()
+
+    created_dest = managed_scripts / "link_tool_1.sh"
+    assert created_dest.is_file() and not created_dest.is_symlink()
+    assert (created_dest.stat().st_mode & 0o777) == 0o755
+    assert win.model.all_actions()[0].command == f"{created_dest} %F"
     win.close()

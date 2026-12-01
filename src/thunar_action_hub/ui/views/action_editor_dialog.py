@@ -9,12 +9,14 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from thunar_action_hub.core.models import Action, generate_unique_id
+from thunar_action_hub.core.uca_parser import find_invalid_xml_char
 from thunar_action_hub.ui.theme import is_dark_palette, status_colors
 from thunar_action_hub.ui.views.editor_tabs import (
     AppearanceConditionsTab,
@@ -159,6 +161,7 @@ class ActionEditorDialog(QDialog):
         self.command_tab.set_command(
             self._source.command,
             suggested_name=self._source.name,
+            duplicate_mode=self._duplicate_mode,
         )
         self.appearance_tab.set_data(self._source)
 
@@ -173,13 +176,55 @@ class ActionEditorDialog(QDialog):
         ):
             if tab_error is not None:
                 return tab_error
+        basic = self.basic_tab.get_data()
+        appear = self.appearance_tab.get_data()
+        command = (
+            self.command_tab.format_managed_command()
+            if self.command_tab.is_managed_mode()
+            else self.command_tab.command_edit.text().strip()
+        )
+        for label, value in (
+            ("Name", basic["name"]),
+            ("Description", basic["description"]),
+            ("Submenu", basic["submenu"]),
+            ("Icon", basic["icon"]),
+            ("Command", command),
+            ("File Pattern", appear["patterns"]),
+            ("Count / Range", appear["range"]),
+        ):
+            bad_char = find_invalid_xml_char(value)
+            if bad_char is not None:
+                return (
+                    f"{label} contains an invalid XML character "
+                    f"(U+{ord(bad_char):04X})."
+                )
         return None
+
+    def confirm_script_overwrite(self, script_path: Path) -> bool:
+        reply = QMessageBox.question(
+            self,
+            "Overwrite Existing Script",
+            (
+                f"A managed script named '{script_path.name}' already exists.\n"
+                "Do you want to overwrite it?"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
 
     def accept(self) -> None:
         error = self.validate()
         if error is not None:
             self.validation_label.setText(error)
             return
+        if self.command_tab.is_managed_mode():
+            overwrite_target = self.command_tab.would_overwrite_existing_script()
+            if overwrite_target is not None and not self.confirm_script_overwrite(overwrite_target):
+                self.validation_label.setText(
+                    f"Script '{overwrite_target.name}' already exists. Choose a different filename."
+                )
+                return
         try:
             self._resolved_command = self.command_tab.resolve_command_and_save_script()
         except (OSError, ValueError) as exc:

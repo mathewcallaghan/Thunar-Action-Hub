@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from thunar_action_hub.config import get_managed_scripts_dir
+from thunar_action_hub.ui.theme import is_dark_palette, status_colors
 
 _TEMPLATES: tuple[tuple[str, str], ...] = (
     ("Bash (#!/usr/bin/env bash)", "#!/usr/bin/env bash"),
@@ -77,8 +78,9 @@ class ScriptEditorDialog(QDialog):
         self.editor.setFont(mono)
         root.addWidget(self.editor, stretch=1)
 
+        err_color = status_colors(dark=is_dark_palette(self))["missing"].name()
         self.validation_label = QLabel("", self)
-        self.validation_label.setStyleSheet("color: #c62828;")
+        self.validation_label.setStyleSheet(f"color: {err_color};")
         self.validation_label.setWordWrap(True)
         root.addWidget(self.validation_label)
 

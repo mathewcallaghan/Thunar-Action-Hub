@@ -4,7 +4,10 @@ import pytest
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication
 
+from thunar_action_hub.ui import theme as theme_mod
 from thunar_action_hub.ui.theme import (
+    _detect_gtk_or_xfce_theme,
+    build_stylesheet,
     bundled_icon_path,
     configure_icon_theme,
     get_app_icon,
@@ -78,6 +81,22 @@ def test_bundled_svg_icons_list_and_resolve(qapp: QApplication, tmp_path: Path) 
     assert not resolve_action_icon(str(custom_svg)).isNull()
 
 
+def test_resolve_action_icon_expands_unset_xdg_data_home(
+    qapp: QApplication,
+    tmp_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert qapp is not None
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    icons_dir = tmp_home / ".local" / "share" / "thunar-action-hub" / "icons"
+    icons_dir.mkdir(parents=True)
+    svg = icons_dir / "custom_xdg.svg"
+    svg.write_text("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'/>", "utf-8")
+
+    icon = resolve_action_icon("$XDG_DATA_HOME/thunar-action-hub/icons/custom_xdg.svg")
+    assert not icon.isNull()
+
+
 def test_configure_icon_theme_resolves_gtk_and_xfce_document_edit(
     qapp: QApplication,
     tmp_path: Path,
@@ -140,3 +159,33 @@ def test_configure_icon_theme_resolves_gtk_and_xfce_document_edit(
     finally:
         QIcon.setThemeSearchPaths(orig_paths)
         QIcon.setThemeName(orig_theme)
+
+
+def test_build_stylesheet_styles_disabled_primary_buttons() -> None:
+    for dark in (False, True):
+        css = build_stylesheet(dark=dark)
+        assert 'QPushButton[primary="true"]:disabled' in css
+        assert 'QPushButton[primary="true"]:hover:!disabled' in css
+
+
+def test_detect_xfce_theme_rejects_entity_expansion(
+    xdg_config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    xsettings = (
+        xdg_config_home / "xfce4" / "xfconf" / "xfce-perchannel-xml" / "xsettings.xml"
+    )
+    xsettings.parent.mkdir(parents=True, exist_ok=True)
+    xsettings.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE channel [ <!ENTITY t "EvilTheme"> ]>\n'
+        '<channel name="xsettings"><property name="Net" type="empty">'
+        '<property name="IconThemeName" type="string" value="&t;"/>'
+        "</property></channel>",
+        encoding="utf-8",
+    )
+
+    assert _detect_gtk_or_xfce_theme() is None
+
+    monkeypatch.setattr(theme_mod, "_DEFUSED_XML", None)
+    assert _detect_gtk_or_xfce_theme() is None

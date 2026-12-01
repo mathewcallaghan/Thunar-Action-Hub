@@ -1,13 +1,16 @@
+import importlib
 import os
 import re
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Any
+from xml.parsers import expat
 
 from PyQt6.QtGui import QColor, QIcon, QPalette
 from PyQt6.QtWidgets import QApplication, QStyle, QWidget
 
+from thunar_action_hub.config import expand_user_path_token
 from thunar_action_hub.resources import (
     bundled_icon_path,
     get_resource_path,
@@ -65,6 +68,54 @@ _THEME_FALLBACK_KEYS: dict[str, str] = {
     "view-refresh": "tah-sync",
 }
 _THEME_CONFIGURED = False
+
+
+def _load_defusedxml() -> tuple[Any, type[BaseException]] | None:
+    try:
+        det = importlib.import_module("defusedxml.ElementTree")
+        dcommon = importlib.import_module("defusedxml.common")
+    except ImportError:
+        return None
+    exc_cls = getattr(dcommon, "DefusedXmlException", None)
+    if not isinstance(exc_cls, type) or not issubclass(exc_cls, BaseException):
+        return None
+    return det, exc_cls
+
+
+_DEFUSED_XML = _load_defusedxml()
+
+
+def _parse_xsettings_xml(xml_text: str) -> ET.Element | None:
+    if _DEFUSED_XML is not None:
+        det, defused_exc = _DEFUSED_XML
+        try:
+            root = det.fromstring(
+                xml_text,
+                forbid_dtd=False,
+                forbid_entities=True,
+                forbid_external=True,
+            )
+        except (ET.ParseError, defused_exc):
+            return None
+        return root if isinstance(root, ET.Element) else None
+
+    checker = expat.ParserCreate()
+
+    def _reject_entity(*_args: object, **_kwargs: object) -> None:
+        raise ET.ParseError("Entity declarations are forbidden")
+
+    def _reject_external(*_args: object, **_kwargs: object) -> int:
+        raise ET.ParseError("External entities are forbidden")
+
+    checker.EntityDeclHandler = _reject_entity
+    checker.UnparsedEntityDeclHandler = _reject_entity
+    checker.ExternalEntityRefHandler = _reject_external
+
+    try:
+        checker.Parse(xml_text, True)
+        return ET.fromstring(xml_text)
+    except (expat.ExpatError, ET.ParseError):
+        return None
 
 
 _SMALL_APP_ICON_SIZES: tuple[int, ...] = (16, 24, 32, 48)
@@ -162,14 +213,15 @@ def _detect_gtk_or_xfce_theme() -> str | None:
     xsettings = config_home / "xfce4" / "xfconf" / "xfce-perchannel-xml" / "xsettings.xml"
     if xsettings.is_file():
         try:
-            root = ET.fromstring(xsettings.read_text(encoding="utf-8"))
+            root = _parse_xsettings_xml(xsettings.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            root = None
+        if root is not None:
             for prop in root.iter("property"):
                 if prop.attrib.get("name") == "IconThemeName":
                     val = prop.attrib.get("value", "").strip()
                     if val:
                         return val
-        except (OSError, UnicodeDecodeError, ET.ParseError):
-            pass
 
     for cfg_file in (
         config_home / "gtk-3.0" / "settings.ini",
@@ -234,8 +286,10 @@ def resolve_action_icon(icon_value: str) -> QIcon:
     trimmed = icon_value.strip()
     if not trimmed:
         return QIcon()
-    if "/" in trimmed or trimmed.startswith(("~", "$HOME", "${HOME}")):
-        candidate = Path(os.path.expandvars(trimmed)).expanduser()
+    if "/" in trimmed or trimmed.startswith(
+        ("~", "$HOME", "${HOME}", "$XDG_DATA_HOME", "${XDG_DATA_HOME}")
+    ):
+        candidate = expand_user_path_token(trimmed)
         if candidate.is_file():
             return QIcon(str(candidate))
         return QIcon()
@@ -246,12 +300,12 @@ def resolve_action_icon(icon_value: str) -> QIcon:
     if not _THEME_CONFIGURED and QApplication.instance() is not None:
         configure_icon_theme()
 
-    theme_icon = cast(QIcon, QIcon.fromTheme(trimmed))
+    theme_icon: QIcon = QIcon.fromTheme(trimmed)
     if not theme_icon.isNull():
         return theme_icon
 
     for alias in _THEME_ICON_ALIASES.get(trimmed, ()):
-        alias_icon = cast(QIcon, QIcon.fromTheme(alias))
+        alias_icon: QIcon = QIcon.fromTheme(alias)
         if not alias_icon.isNull():
             return alias_icon
 
@@ -332,9 +386,14 @@ def build_stylesheet(*, dark: bool) -> str:
         color: #ffffff;
         font-weight: 600;
     }}
-    QPushButton[primary="true"]:hover {{
+    QPushButton[primary="true"]:hover:!disabled {{
         background-color: {accent_hover};
         border-color: {accent_hover};
+    }}
+    QPushButton[primary="true"]:disabled {{
+        background-color: {surface};
+        border-color: {border};
+        color: {text_muted};
     }}
     QPushButton[danger="true"]:hover:!disabled {{
         background-color: {danger_bg};

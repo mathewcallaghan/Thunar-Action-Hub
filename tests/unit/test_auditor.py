@@ -313,6 +313,18 @@ def test_auditor_marks_dynamic_tokens_and_inline_functions_as_unverified(
     assert kw_states["missing_bin"] == "missing"
     assert kw_states["run_step"] == "unverified"
 
+    # Compact function declaration syntax without spaces
+    for fn_syntax in (
+        'my_compact(){ ffmpeg -i "$1" out.mp4; }; my_compact %f',
+        'my_spaced (){ ffmpeg -i "$1" out.mp4; }; my_spaced %f',
+        'function my_fn_compact(){ ffmpeg -i "$1" out.mp4; }; my_fn_compact %f',
+        'function my_fn_spaced (){ ffmpeg -i "$1" out.mp4; }; my_fn_spaced %f',
+    ):
+        compact_res = auditor.audit_action(_action(fn_syntax))
+        compact_states = {c.target: c.state for c in compact_res.checks}
+        assert compact_states["ffmpeg"] == "ok"
+        assert compact_res.overall_state == "unverified"
+
 
 def test_auditor_ignores_destination_directories_and_file_commands(
     monkeypatch: pytest.MonkeyPatch,
@@ -507,3 +519,259 @@ def test_audit_command_with_bare_redirect_operators(
         assert res.overall_state == "ok", f"Unexpected state for {cmd!r}: {res.checks}"
         assert not res.missing_items
         assert [c.target for c in res.checks] == ["ffmpeg"]
+
+
+def test_auditor_distinguishes_python_flags_from_shell_c(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
+) -> None:
+    present = {"python3", "python", "bash", "ffmpeg"}
+    monkeypatch.setattr(
+        "thunar_action_hub.core.auditor.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in present else None,
+    )
+    ok_tool = tmp_home / "bin" / "ok_tool"
+    ok_tool.parent.mkdir(parents=True, exist_ok=True)
+    ok_tool.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+    ok_tool.chmod(0o755)
+
+    auditor = DependencyAuditor()
+
+    py_c = auditor.audit_action(_action('python3 -c "import os; print(os.getcwd())"'))
+    assert py_c.is_ok
+    assert [c.target for c in py_c.checks] == ["python3"]
+
+    py_bare_c = auditor.audit_action(_action("python3 -c"))
+    assert py_bare_c.is_ok
+    assert [c.target for c in py_bare_c.checks] == ["python3"]
+
+    py_w_c = auditor.audit_action(_action('python -W ignore -c "import sys"'))
+    assert py_w_c.is_ok
+    assert [c.target for c in py_w_c.checks] == ["python"]
+
+    py_m = auditor.audit_action(_action("python3 -m http.server %f"))
+    assert py_m.is_ok
+    assert [c.target for c in py_m.checks] == ["python3"]
+
+    py_w_script = auditor.audit_action(_action("python3 -W ignore -- ~/bin/ok_tool %f"))
+    assert py_w_script.is_ok
+    assert {c.target for c in py_w_script.checks} == {"python3", "~/bin/ok_tool"}
+
+    py_u_missing = auditor.audit_action(_action("python3 -u ~/bin/missing_tool %f"))
+    assert py_u_missing.overall_state == "missing"
+    assert [c.target for c in py_u_missing.missing_items] == ["~/bin/missing_tool"]
+
+    sh_o = auditor.audit_action(_action('bash -o pipefail -c "ffmpeg -i %f out.mp4"'))
+    assert sh_o.is_ok
+    assert {c.target for c in sh_o.checks} == {"bash", "ffmpeg"}
+
+    sh_plus = auditor.audit_action(_action("bash +x ~/bin/ok_tool %f"))
+    assert sh_plus.is_ok
+    assert {c.target for c in sh_plus.checks} == {"bash", "~/bin/ok_tool"}
+
+
+def test_auditor_handles_spaced_shebang_and_xdg_data_home_scripts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
+    xdg_data_home: Path,
+) -> None:
+    monkeypatch.setattr(
+        "thunar_action_hub.core.auditor.shutil.which",
+        lambda name: "/usr/bin/myviewer" if name == "myviewer" else None,
+    )
+    monkeypatch.setattr(
+        "thunar_action_hub.core.auditor.os.access",
+        lambda p, _m: Path(p).stat().st_mode & 0o111 != 0,
+    )
+
+    docs_dir = tmp_home / "Documents"
+    docs_dir.mkdir(parents=True)
+    spaced = docs_dir / "spaced_shebang"
+    spaced.write_text("#! /bin/sh\necho ok\n", encoding="utf-8")
+    spaced.chmod(0o644)
+
+    managed_dir = xdg_data_home / "thunar-action-hub" / "scripts"
+    managed_dir.mkdir(parents=True)
+    xdg_tool = managed_dir / "xdg_tool.sh"
+    xdg_tool.write_text("#! /usr/bin/env bash\necho xdg\n", encoding="utf-8")
+    xdg_tool.chmod(0o755)
+
+    auditor = DependencyAuditor()
+
+    spaced_res = auditor.audit_action(_action("myviewer ~/Documents/spaced_shebang"))
+    assert spaced_res.overall_state == "not_executable"
+
+    for cmd in (
+        "$XDG_DATA_HOME/thunar-action-hub/scripts/xdg_tool.sh %f",
+        "${XDG_DATA_HOME}/thunar-action-hub/scripts/xdg_tool.sh %f",
+    ):
+        res = auditor.audit_action(_action(cmd))
+        assert res.is_ok
+        assert res.checks[0].kind == "script"
+        assert res.checks[0].external is False
+        assert res.checks[0].resolved_path == str(xdg_tool)
+
+
+def test_auditor_rejects_relative_traversal_escape_from_script_dirs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
+) -> None:
+    monkeypatch.setattr("thunar_action_hub.core.auditor.shutil.which", lambda _name: None)
+    outside = tmp_home / "secret.sh"
+    outside.write_text("#!/bin/sh\necho secret\n", encoding="utf-8")
+    outside.chmod(0o755)
+
+    auditor = DependencyAuditor()
+    res = auditor.audit_action(_action("sub/../../../../../secret.sh %f"))
+    assert res.overall_state == "missing"
+    assert res.checks[0].kind == "binary"
+
+
+def test_auditor_handles_permission_error_gracefully(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
+) -> None:
+    locked_dir = tmp_home / "locked_scripts"
+    locked_dir.mkdir(parents=True)
+    locked_script = locked_dir / "tool.sh"
+    locked_script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+
+    real_exists = Path.exists
+
+    def _deny_exists(self_path: Path) -> bool:
+        if self_path == locked_script:
+            raise PermissionError("permission denied")
+        return real_exists(self_path)
+
+    monkeypatch.setattr(Path, "exists", _deny_exists)
+    monkeypatch.setattr("thunar_action_hub.core.auditor.shutil.which", lambda _name: None)
+
+    auditor = DependencyAuditor()
+    res = auditor.audit_action(_action("~/locked_scripts/tool.sh %f"))
+    assert res.overall_state == "unverified"
+    assert len(res.unverified_items) == 1
+    assert "Cannot inspect path" in res.unverified_items[0].hint
+
+
+def test_auditor_unwraps_env_split_string_and_case_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    present = {"ffmpeg", "optipng", "notify-send"}
+    monkeypatch.setattr(
+        "thunar_action_hub.core.auditor.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in present else None,
+    )
+    auditor = DependencyAuditor()
+
+    env_split = auditor.audit_action(
+        _action('env -i -S "FOO=1 ffmpeg -i %f out.mp4"')
+    )
+    assert env_split.is_ok
+    assert [c.target for c in env_split.checks] == ["ffmpeg"]
+
+    env_eq_missing = auditor.audit_action(
+        _action('env --split-string="missing_tool %f"')
+    )
+    assert env_eq_missing.overall_state == "missing"
+    assert [c.target for c in env_eq_missing.checks] == ["missing_tool"]
+
+    env_bare_s = auditor.audit_action(_action("env -S"))
+    assert [c.target for c in env_bare_s.checks] == ["env"]
+
+    env_var_only_s = auditor.audit_action(_action('env -S "FOO=1" ffmpeg -i %f out.mp4'))
+    assert env_var_only_s.is_ok
+    assert [c.target for c in env_var_only_s.checks] == ["ffmpeg"]
+
+    case_cmd = _action(
+        'case "$1" in (*.png|*.PNG) optipng "$1" && notify-send ok;; '
+        '*.jpg) missing_jpg "$1";; *) echo default;; esac'
+    )
+    case_res = auditor.audit_action(case_cmd)
+    states = {c.target: c.state for c in case_res.checks}
+    assert states == {
+        "optipng": "ok",
+        "notify-send": "ok",
+        "missing_jpg": "missing",
+    }
+    assert "*.jpg)" not in states
+    assert "*.PNG)" not in states
+
+
+def test_auditor_flags_primary_non_exec_home_script_without_shebang(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_home: Path,
+) -> None:
+    monkeypatch.setattr(
+        "thunar_action_hub.core.auditor.shutil.which",
+        lambda name: "/usr/bin/myviewer" if name == "myviewer" else None,
+    )
+    monkeypatch.setattr(
+        "thunar_action_hub.core.auditor.os.access",
+        lambda p, _m: Path(p).stat().st_mode & 0o111 != 0,
+    )
+
+    scripts_dir = tmp_home / "scripts"
+    scripts_dir.mkdir(parents=True)
+
+    primary_script = scripts_dir / "no_shebang.sh"
+    primary_script.write_text("echo hello\n", encoding="utf-8")
+    primary_script.chmod(0o644)
+
+    data_file = scripts_dir / "notes.txt"
+    data_file.write_text("plain notes\n", encoding="utf-8")
+    data_file.chmod(0o644)
+
+    auditor = DependencyAuditor()
+
+    res = auditor.audit_action(_action("~/scripts/no_shebang.sh %f"))
+    assert res.overall_state == "not_executable"
+    assert [c.target for c in res.non_executable_items] == ["~/scripts/no_shebang.sh"]
+    assert res.non_executable_items[0].kind == "script"
+
+    primary_script.chmod(0o755)
+    ok_res = auditor.audit_action(_action("~/scripts/no_shebang.sh %f"))
+    assert ok_res.is_ok
+
+    sec_res = auditor.audit_action(_action("myviewer ~/scripts/notes.txt"))
+    assert sec_res.is_ok
+    assert [c.target for c in sec_res.checks] == ["myviewer"]
+
+
+def test_auditor_handles_mid_word_hash_and_word_boundary_comments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    present = {"convert", "notify-send", "echo"}
+    monkeypatch.setattr(
+        "thunar_action_hub.core.auditor.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in present else None,
+    )
+    auditor = DependencyAuditor()
+
+    # Mid-word '#' must not be treated as a comment
+    mid_word_res = auditor.audit_action(
+        _action("convert %f out#1.png && notify-send done")
+    )
+    targets = {c.target: c.state for c in mid_word_res.checks}
+    assert targets == {"convert": "ok", "notify-send": "ok"}
+    assert mid_word_res.is_ok
+
+    mid_word_missing = auditor.audit_action(
+        _action("convert %f out#1.png && missing_tool_after_hash %f")
+    )
+    missing_targets = {c.target: c.state for c in mid_word_missing.checks}
+    assert missing_targets == {"convert": "ok", "missing_tool_after_hash": "missing"}
+
+    # Word-boundary '#' is treated as a comment up to newline or EOF
+    comment_res = auditor.audit_action(
+        _action("convert %f out.png # note with missing_bin\nnotify-send ok")
+    )
+    comment_targets = {c.target: c.state for c in comment_res.checks}
+    assert comment_targets == {"convert": "ok", "notify-send": "ok"}
+    assert "missing_bin" not in comment_targets
+
+    comment_semicolon = auditor.audit_action(
+        _action("echo foo; # comment with missing_tool\nnotify-send ok")
+    )
+    semi_targets = {c.target: c.state for c in comment_semicolon.checks}
+    assert semi_targets == {"notify-send": "ok"}
+    assert "missing_tool" not in semi_targets

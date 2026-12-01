@@ -1,3 +1,4 @@
+import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -27,19 +28,25 @@ from PyQt6.QtWidgets import (
 )
 
 from thunar_action_hub.config import ConfigManager
-from thunar_action_hub.core.disabled_store import merge_actions
+from thunar_action_hub.core.disabled_store import DisabledStoreError, merge_actions
 from thunar_action_hub.core.models import (
     Action,
     AssetConflictPolicy,
     ConflictPolicy,
     generate_unique_id,
 )
+from thunar_action_hub.core.uca_parser import UcaParseError
 from thunar_action_hub.storage.backup_service import (
     BackupError,
     BackupService,
     ExternalModificationError,
 )
-from thunar_action_hub.storage.deployer import AssetDeployer, AssetDeployError
+from thunar_action_hub.storage.deployer import (
+    AssetDeployer,
+    AssetDeployError,
+    DeployResult,
+    referenced_archive_assets,
+)
 from thunar_action_hub.storage.packager import (
     ActionCollision,
     ActionPackager,
@@ -49,6 +56,8 @@ from thunar_action_hub.storage.packager import (
     PackageError,
 )
 from thunar_action_hub.ui.theme import is_dark_palette, status_colors
+
+logger = logging.getLogger(__name__)
 
 
 def _clone_actions(actions: Sequence[Action]) -> list[Action]:
@@ -62,6 +71,30 @@ def _clone_actions(actions: Sequence[Action]) -> list[Action]:
         )
         for a in actions
     ]
+
+
+def _filter_loaded_archive(loaded: LoadedArchive, selected_ids: set[str]) -> LoadedArchive:
+    needed_scripts, needed_icons = referenced_archive_assets(loaded, selected_ids)
+    filtered_bundle = replace(
+        loaded.bundle,
+        actions=[a for a in loaded.bundle.actions if a.unique_id in selected_ids],
+        disabled_records=[
+            r for r in loaded.bundle.disabled_records if r.action.unique_id in selected_ids
+        ],
+        scripts={k: v for k, v in loaded.bundle.scripts.items() if k in needed_scripts},
+        icons={k: v for k, v in loaded.bundle.icons.items() if k in needed_icons},
+    )
+    return LoadedArchive(
+        bundle=filtered_bundle,
+        script_entries=[e for e in loaded.script_entries if e.archive_path in needed_scripts],
+        icon_entries=[e for e in loaded.icon_entries if e.archive_path in needed_icons],
+        script_payloads={
+            k: v for k, v in loaded.script_payloads.items() if k in needed_scripts
+        },
+        icon_payloads={k: v for k, v in loaded.icon_payloads.items() if k in needed_icons},
+        raw_actions_xml=loaded.raw_actions_xml,
+        raw_disabled_json=loaded.raw_disabled_json,
+    )
 
 
 class _TransferWorkerSignals(QObject):
@@ -262,6 +295,7 @@ class DataTransferDialog(QDialog):
         self._worker_pool.setMaxThreadCount(1)
         self._active_tasks: set[_TransferWorkerTask] = set()
         self._busy = False
+        self._closing = False
 
         self.setWindowTitle("Backup, Export & Import")
         self.resize(700, 520)
@@ -288,10 +322,12 @@ class DataTransferDialog(QDialog):
         )
 
     def reject(self) -> None:
+        self._closing = True
         self.wait_for_pending_tasks()
         super().reject()
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
+        self._closing = True
         self.wait_for_pending_tasks()
         super().closeEvent(a0)
 
@@ -428,7 +464,13 @@ class DataTransferDialog(QDialog):
 
         self.cloud_dir_label.setText(f"Cloud Sync Folder: {cloud_dir}")
         self.create_backup_btn.setEnabled(True)
-        snapshots = self._backup_service.list_cloud_backups(cloud_dir)
+        try:
+            snapshots = self._backup_service.list_cloud_backups(cloud_dir)
+        except BackupError as exc:
+            self.cloud_dir_label.setText(f"Cloud Sync Folder: {cloud_dir} (Unavailable)")
+            self.restore_backup_btn.setEnabled(False)
+            self.status_label.setText(f"Warning: {exc}")
+            return
         for snap in snapshots:
             item = QListWidgetItem(snap.name, self.backups_list)
             item.setData(Qt.ItemDataRole.UserRole, str(snap))
@@ -470,6 +512,12 @@ class DataTransferDialog(QDialog):
         signals = _TransferWorkerSignals()
 
         def _on_finished(task: object, created: object, error_msg: str) -> None:
+            if isinstance(task, _TransferWorkerTask):
+                self._active_tasks.discard(task)
+            if self._closing:
+                if on_done is not None:
+                    on_done(None)
+                return
             self._set_busy(False)
             created_path = created if isinstance(created, Path) else None
             if error_msg:
@@ -477,8 +525,6 @@ class DataTransferDialog(QDialog):
             elif created_path is not None:
                 self.refresh_cloud_backups()
                 self.status_label.setText(f"Created snapshot: {created_path.name}")
-            if isinstance(task, _TransferWorkerTask):
-                self._active_tasks.discard(task)
             if on_done is not None:
                 on_done(created_path)
 
@@ -488,6 +534,10 @@ class DataTransferDialog(QDialog):
             try:
                 created = self._backup_service.create_cloud_backup(actions_copy)
             except BackupError as exc:
+                signals.backup_finished.emit(task, None, str(exc))
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error creating cloud backup")
                 signals.backup_finished.emit(task, None, str(exc))
                 return
             signals.backup_finished.emit(task, created, "")
@@ -519,16 +569,25 @@ class DataTransferDialog(QDialog):
             error_msg: str,
             status_msg: str,
         ) -> None:
-            self._set_busy(False)
-            if ok:
-                self._current_actions = _clone_actions(restored)
-                self._populate_export_list()
-                self.workspace_updated.emit(self.current_actions)
-                self.status_label.setText(status_msg)
-            elif error_msg:
-                self.show_error("Restore Failed", error_msg)
             if isinstance(task, _TransferWorkerTask):
                 self._active_tasks.discard(task)
+            if self._closing:
+                if ok:
+                    self._current_actions = _clone_actions(restored)
+                    self.workspace_updated.emit(self.current_actions)
+                if on_done is not None:
+                    on_done(ok)
+                return
+            if ok:
+                self._current_actions = _clone_actions(restored)
+                self.refresh_cloud_backups()
+                self._populate_export_list()
+                self._refresh_import_collisions()
+                self.workspace_updated.emit(self.current_actions)
+                self.status_label.setText(status_msg)
+            self._set_busy(False)
+            if not ok and error_msg:
+                self.show_error("Restore Failed", error_msg)
             if on_done is not None:
                 on_done(ok)
 
@@ -539,13 +598,17 @@ class DataTransferDialog(QDialog):
             error_msg: str,
             _path_str: str,
         ) -> None:
+            if isinstance(task, _TransferWorkerTask):
+                self._active_tasks.discard(task)
+            if self._closing:
+                if on_done is not None:
+                    on_done(False)
+                return
             if error_msg or not isinstance(loaded_obj, LoadedArchive) or not isinstance(
                 collisions_obj, CollisionReport
             ):
                 self._set_busy(False)
                 self.show_error("Invalid Snapshot", error_msg or "Failed to inspect snapshot.")
-                if isinstance(task, _TransferWorkerTask):
-                    self._active_tasks.discard(task)
                 if on_done is not None:
                     on_done(False)
                 return
@@ -556,8 +619,6 @@ class DataTransferDialog(QDialog):
                 confirmed = self.confirm_executable_bundle_import(loaded_obj)
             if not confirmed:
                 self._set_busy(False, "Restore cancelled.")
-                if isinstance(task, _TransferWorkerTask):
-                    self._active_tasks.discard(task)
                 if on_done is not None:
                     on_done(False)
                 return
@@ -568,8 +629,6 @@ class DataTransferDialog(QDialog):
             )
             if script_policies is None or icon_policies is None:
                 self._set_busy(False)
-                if isinstance(task, _TransferWorkerTask):
-                    self._active_tasks.discard(task)
                 if on_done is not None:
                     on_done(False)
                 return
@@ -578,54 +637,75 @@ class DataTransferDialog(QDialog):
             current_copy = _clone_actions(self._current_actions)
 
             def _apply_work(apply_task: _TransferWorkerTask) -> None:
-                self._backup_service.maybe_auto_backup(current_copy)
                 try:
-                    deploy_result = self._deployer.deploy_bundle(
-                        loaded_obj,
-                        script_policies=script_policies,
-                        icon_policies=icon_policies,
-                    )
-                except AssetDeployError as exc:
-                    signals.apply_finished.emit(
-                        apply_task, False, [], "Restore Failed", str(exc), ""
-                    )
-                    return
-
-                restored = merge_actions(deploy_result.actions, deploy_result.disabled_records)
-                try:
-                    self._backup_service.save_workspace(
-                        restored, force=True, trigger_auto_backup=False
-                    )
-                except (BackupError, ExternalModificationError) as exc:
+                    self._backup_service.maybe_auto_backup(current_copy)
+                    deploy_result: DeployResult | None = None
                     try:
-                        deploy_result.rollback()
-                    except AssetDeployError as rb_exc:
+                        deploy_result = self._deployer.deploy_bundle(
+                            loaded_obj,
+                            script_policies=script_policies,
+                            icon_policies=icon_policies,
+                        )
+                    except AssetDeployError as exc:
                         signals.apply_finished.emit(
-                            apply_task,
-                            False,
-                            [],
-                            "Restore Failed",
-                            f"{exc}\n\nRollback error: {rb_exc}",
-                            "",
+                            apply_task, False, [], "Restore Failed", str(exc), ""
                         )
                         return
+
+                    try:
+                        restored = merge_actions(
+                            deploy_result.actions, deploy_result.disabled_records
+                        )
+                        self._backup_service.save_workspace(
+                            restored, force=True, trigger_auto_backup=False
+                        )
+                    except BaseException as exc:
+                        if isinstance(exc, Exception) and not isinstance(
+                            exc,
+                            (
+                                BackupError,
+                                ExternalModificationError,
+                                UcaParseError,
+                                DisabledStoreError,
+                            ),
+                        ):
+                            logger.exception("Unexpected error saving restored snapshot")
+                        try:
+                            deploy_result.rollback()
+                        except AssetDeployError as rb_exc:
+                            if isinstance(exc, Exception):
+                                signals.apply_finished.emit(
+                                    apply_task,
+                                    False,
+                                    [],
+                                    "Restore Failed",
+                                    f"{exc}\n\nRollback error: {rb_exc}",
+                                    "",
+                                )
+                                return
+                            raise
+                        if isinstance(exc, Exception):
+                            signals.apply_finished.emit(
+                                apply_task, False, [], "Restore Failed", str(exc), ""
+                            )
+                            return
+                        raise
+
+                    signals.apply_finished.emit(
+                        apply_task,
+                        True,
+                        restored,
+                        "",
+                        "",
+                        f"Restored {len(restored)} action(s) from {snapshot_path.name}",
+                    )
+                except Exception as exc:
+                    logger.exception("Unexpected error restoring snapshot")
                     signals.apply_finished.emit(
                         apply_task, False, [], "Restore Failed", str(exc), ""
                     )
-                    return
-
-                signals.apply_finished.emit(
-                    apply_task,
-                    True,
-                    restored,
-                    "",
-                    "",
-                    f"Restored {len(restored)} action(s) from {snapshot_path.name}",
-                )
 
             self._submit_task(_apply_work, signals)
-            if isinstance(task, _TransferWorkerTask):
-                self._active_tasks.discard(task)
 
         signals.restore_inspected.connect(_on_inspected)
         signals.apply_finished.connect(_on_apply_finished)
@@ -635,6 +715,12 @@ class DataTransferDialog(QDialog):
                 loaded = self._packager.inspect_archive(snapshot_path)
                 collisions = self._packager.detect_collisions(loaded, [])
             except PackageError as exc:
+                signals.restore_inspected.emit(
+                    task, None, None, str(exc), str(snapshot_path)
+                )
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error inspecting snapshot")
                 signals.restore_inspected.emit(
                     task, None, None, str(exc), str(snapshot_path)
                 )
@@ -682,13 +768,17 @@ class DataTransferDialog(QDialog):
         def _on_finished(
             task: object, ok: bool, status_msg: str, error_msg: str
         ) -> None:
+            if isinstance(task, _TransferWorkerTask):
+                self._active_tasks.discard(task)
+            if self._closing:
+                if on_done is not None:
+                    on_done(False)
+                return
             self._set_busy(False)
             if ok:
                 self.status_label.setText(status_msg)
             else:
                 self.show_error("Export Failed", error_msg)
-            if isinstance(task, _TransferWorkerTask):
-                self._active_tasks.discard(task)
             if on_done is not None:
                 on_done(ok)
 
@@ -702,6 +792,10 @@ class DataTransferDialog(QDialog):
                     bundle_type="selective",
                 )
             except PackageError as exc:
+                signals.export_finished.emit(task, False, "", str(exc))
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error exporting bundle")
                 signals.export_finished.emit(task, False, "", str(exc))
                 return
             warn_note = f" Warnings: {'; '.join(bundle.warnings)}" if bundle.warnings else ""
@@ -725,6 +819,39 @@ class DataTransferDialog(QDialog):
             out_path = Path(f"{out_path}.uca.tar.gz")
         self._start_export_selected(out_path)
 
+    @staticmethod
+    def _format_import_summary(
+        loaded: LoadedArchive,
+        collisions: CollisionReport,
+    ) -> str:
+        incoming_count = len(loaded.bundle.actions) + len(loaded.bundle.disabled_records)
+        asset_conflicts = len(collisions.script_collisions) + len(collisions.icon_collisions)
+        summary = (
+            f"Actions: {incoming_count} | Scripts: {len(loaded.script_entries)} | "
+            f"Icons: {len(loaded.icon_entries)} | "
+            f"Action conflicts: {len(collisions.action_collisions)} | "
+            f"Asset conflicts: {asset_conflicts}"
+        )
+        if loaded.bundle.warnings:
+            summary += f" | Warnings: {'; '.join(loaded.bundle.warnings)}"
+        return summary
+
+    def _refresh_import_collisions(self) -> None:
+        if self._loaded_import is None:
+            self._import_collisions = None
+            return
+        try:
+            collisions = self._packager.detect_collisions(
+                self._loaded_import,
+                self._current_actions,
+            )
+        except PackageError:
+            return
+        self._import_collisions = collisions
+        self.import_summary_label.setText(
+            self._format_import_summary(self._loaded_import, collisions)
+        )
+
     def _start_load_import_preview(
         self,
         archive_path: Path,
@@ -741,6 +868,12 @@ class DataTransferDialog(QDialog):
             error_msg: str,
             path_str: str,
         ) -> None:
+            if isinstance(task, _TransferWorkerTask):
+                self._active_tasks.discard(task)
+            if self._closing:
+                if on_done is not None:
+                    on_done(False)
+                return
             if error_msg or not isinstance(loaded_obj, LoadedArchive) or not isinstance(
                 collisions_obj, CollisionReport
             ):
@@ -748,8 +881,6 @@ class DataTransferDialog(QDialog):
                 self._import_collisions = None
                 self._set_busy(False)
                 self.show_error("Invalid Bundle", error_msg or "Failed to load archive.")
-                if isinstance(task, _TransferWorkerTask):
-                    self._active_tasks.discard(task)
                 if on_done is not None:
                     on_done(False)
                 return
@@ -773,19 +904,10 @@ class DataTransferDialog(QDialog):
                 item.setCheckState(Qt.CheckState.Checked)
                 item.setData(Qt.ItemDataRole.UserRole, action.unique_id)
 
-            summary = (
-                f"Actions: {len(incoming_all)} | Scripts: {len(loaded_obj.script_entries)} | "
-                f"Icons: {len(loaded_obj.icon_entries)} | "
-                f"Action conflicts: {len(collisions_obj.action_collisions)} | "
-                f"Asset conflicts: "
-                f"{len(collisions_obj.script_collisions) + len(collisions_obj.icon_collisions)}"
+            self.import_summary_label.setText(
+                self._format_import_summary(loaded_obj, collisions_obj)
             )
-            if loaded_obj.bundle.warnings:
-                summary += f" | Warnings: {'; '.join(loaded_obj.bundle.warnings)}"
-            self.import_summary_label.setText(summary)
             self._set_busy(False, f"Loaded preview for {Path(path_str).name}")
-            if isinstance(task, _TransferWorkerTask):
-                self._active_tasks.discard(task)
             if on_done is not None:
                 on_done(True)
 
@@ -796,6 +918,12 @@ class DataTransferDialog(QDialog):
                 loaded = self._packager.inspect_archive(archive_path)
                 collisions = self._packager.detect_collisions(loaded, existing_copy)
             except PackageError as exc:
+                signals.preview_finished.emit(
+                    task, None, None, str(exc), str(archive_path)
+                )
+                return
+            except Exception as exc:
+                logger.exception("Unexpected error inspecting import archive")
                 signals.preview_finished.emit(
                     task, None, None, str(exc), str(archive_path)
                 )
@@ -850,12 +978,6 @@ class DataTransferDialog(QDialog):
                 on_done(False)
             return
 
-        if not self.confirm_executable_bundle_import(loaded):
-            self.status_label.setText("Import cancelled.")
-            if on_done is not None:
-                on_done(False)
-            return
-
         relevant_action_collisions = [
             c
             for c in self._import_collisions.action_collisions
@@ -878,9 +1000,28 @@ class DataTransferDialog(QDialog):
                 on_done(True)
             return
 
+        if not self.confirm_executable_bundle_import(
+            _filter_loaded_archive(loaded, effective_ids)
+        ):
+            self.status_label.setText("Import cancelled.")
+            if on_done is not None:
+                on_done(False)
+            return
+
+        needed_scripts, needed_icons = referenced_archive_assets(loaded, effective_ids)
+        relevant_script_collisions = [
+            c
+            for c in self._import_collisions.script_collisions
+            if c.archive_path in needed_scripts
+        ]
+        relevant_icon_collisions = [
+            c
+            for c in self._import_collisions.icon_collisions
+            if c.archive_path in needed_icons
+        ]
         script_policies, icon_policies = self.resolve_asset_conflicts(
-            self._import_collisions.script_collisions,
-            self._import_collisions.icon_collisions,
+            relevant_script_collisions,
+            relevant_icon_collisions,
         )
         if script_policies is None or icon_policies is None:
             if on_done is not None:
@@ -899,16 +1040,24 @@ class DataTransferDialog(QDialog):
             err_msg: str,
             status_msg: str,
         ) -> None:
+            if isinstance(task, _TransferWorkerTask):
+                self._active_tasks.discard(task)
+            if self._closing:
+                if ok:
+                    self._current_actions = _clone_actions(updated_library)
+                    self.workspace_updated.emit(self.current_actions)
+                if on_done is not None:
+                    on_done(ok)
+                return
             self._set_busy(False)
             if ok:
                 self._current_actions = _clone_actions(updated_library)
                 self._populate_export_list()
+                self._refresh_import_collisions()
                 self.workspace_updated.emit(self.current_actions)
                 self.status_label.setText(status_msg)
             elif err_msg:
                 self.show_error(err_title, err_msg)
-            if isinstance(task, _TransferWorkerTask):
-                self._active_tasks.discard(task)
             if on_done is not None:
                 on_done(ok)
 
@@ -916,86 +1065,147 @@ class DataTransferDialog(QDialog):
 
         def _work(task: _TransferWorkerTask) -> None:
             try:
-                deploy_result = self._deployer.deploy_bundle(
-                    loaded,
-                    script_policies=script_policies,
-                    icon_policies=icon_policies,
-                    selected_action_ids=effective_ids,
-                )
-            except AssetDeployError as exc:
-                signals.apply_finished.emit(
-                    task, False, [], "Asset Deployment Failed", str(exc), ""
-                )
-                return
-
-            merged_incoming = merge_actions(
-                deploy_result.actions, deploy_result.disabled_records
-            )
-            updated_library = _clone_actions(current_copy)
-            collisions_by_uid = {
-                c.incoming.unique_id: c for c in relevant_action_collisions
-            }
-
-            for incoming in merged_incoming:
-                collision = collisions_by_uid.get(incoming.unique_id)
-                if collision is None:
-                    updated_library.append(incoming)
-                    continue
-
-                policy = action_policies.get(incoming.unique_id, ConflictPolicy.OVERWRITE)
-                if policy == ConflictPolicy.SKIP:
-                    continue
-                if policy == ConflictPolicy.IMPORT_AS_COPY:
-                    updated_library.append(replace(incoming, unique_id=generate_unique_id()))
-                    continue
-
-                target_existing = collision.matched_by_id or collision.matched_by_name
-                if target_existing is not None:
-                    preserved_uid = target_existing.unique_id
-                    replaced_idx = next(
-                        (
-                            idx
-                            for idx, existing in enumerate(updated_library)
-                            if existing.unique_id == preserved_uid
-                        ),
-                        -1,
-                    )
-                    replacement = replace(incoming, unique_id=preserved_uid)
-                    if replaced_idx >= 0:
-                        updated_library[replaced_idx] = replacement
-                    else:
-                        updated_library.append(replacement)
-                else:
-                    updated_library.append(incoming)
-
-            try:
-                self._backup_service.save_workspace(updated_library)
-            except (BackupError, ExternalModificationError) as exc:
                 try:
-                    deploy_result.rollback()
-                except AssetDeployError as rb_exc:
+                    deploy_result = self._deployer.deploy_bundle(
+                        loaded,
+                        script_policies=script_policies,
+                        icon_policies=icon_policies,
+                        selected_action_ids=effective_ids,
+                    )
+                except AssetDeployError as exc:
                     signals.apply_finished.emit(
-                        task,
-                        False,
-                        [],
-                        "Import Save Failed",
-                        f"{exc}\n\nRollback error: {rb_exc}",
-                        "",
+                        task, False, [], "Asset Deployment Failed", str(exc), ""
                     )
                     return
-                signals.apply_finished.emit(
-                    task, False, [], "Import Save Failed", str(exc), ""
-                )
-                return
 
-            signals.apply_finished.emit(
-                task,
-                True,
-                updated_library,
-                "",
-                "",
-                f"Imported {len(merged_incoming)} action(s).",
-            )
+                try:
+                    merged_incoming = merge_actions(
+                        deploy_result.actions, deploy_result.disabled_records
+                    )
+                    updated_library = _clone_actions(current_copy)
+                    collisions_by_uid = {
+                        c.incoming.unique_id: c for c in relevant_action_collisions
+                    }
+                    used_target_uids: set[str] = set()
+
+                    for incoming in merged_incoming:
+                        collision = collisions_by_uid.get(incoming.unique_id)
+                        if collision is None:
+                            updated_library.append(incoming)
+                            continue
+
+                        policy = action_policies.get(
+                            incoming.unique_id, ConflictPolicy.OVERWRITE
+                        )
+                        if policy == ConflictPolicy.SKIP:
+                            continue
+                        if policy == ConflictPolicy.IMPORT_AS_COPY:
+                            updated_library.append(
+                                replace(incoming, unique_id=generate_unique_id())
+                            )
+                            continue
+
+                        target_existing = collision.matched_by_id or collision.matched_by_name
+                        if (
+                            target_existing is not None
+                            and target_existing.unique_id not in used_target_uids
+                        ):
+                            preserved_uid = target_existing.unique_id
+                            used_target_uids.add(preserved_uid)
+                            replaced_idx = next(
+                                (
+                                    idx
+                                    for idx, existing in enumerate(updated_library)
+                                    if existing.unique_id == preserved_uid
+                                ),
+                                -1,
+                            )
+                            replacement = replace(incoming, unique_id=preserved_uid)
+                            if replaced_idx >= 0:
+                                updated_library[replaced_idx] = replacement
+                            else:
+                                updated_library.append(replacement)
+                        else:
+                            updated_library.append(
+                                replace(incoming, unique_id=generate_unique_id())
+                            )
+
+                    self._backup_service.save_workspace(updated_library)
+                except ExternalModificationError as exc:
+                    guidance = (
+                        f"{exc} Reload the main workspace before importing so external "
+                        "changes to uca.xml are not overwritten."
+                    )
+                    try:
+                        deploy_result.rollback()
+                    except AssetDeployError as rb_exc:
+                        signals.apply_finished.emit(
+                            task,
+                            False,
+                            [],
+                            "External Modification Detected",
+                            f"{guidance}\n\nRollback error: {rb_exc}",
+                            "",
+                        )
+                        return
+                    signals.apply_finished.emit(
+                        task, False, [], "External Modification Detected", guidance, ""
+                    )
+                    return
+                except (BackupError, UcaParseError, DisabledStoreError) as exc:
+                    try:
+                        deploy_result.rollback()
+                    except AssetDeployError as rb_exc:
+                        signals.apply_finished.emit(
+                            task,
+                            False,
+                            [],
+                            "Import Save Failed",
+                            f"{exc}\n\nRollback error: {rb_exc}",
+                            "",
+                        )
+                        return
+                    signals.apply_finished.emit(
+                        task, False, [], "Import Save Failed", str(exc), ""
+                    )
+                    return
+                except BaseException as exc:
+                    if isinstance(exc, Exception):
+                        logger.exception("Unexpected error applying bundle import")
+                    try:
+                        deploy_result.rollback()
+                    except AssetDeployError as rb_exc:
+                        if isinstance(exc, Exception):
+                            signals.apply_finished.emit(
+                                task,
+                                False,
+                                [],
+                                "Import Failed",
+                                f"{exc}\n\nRollback error: {rb_exc}",
+                                "",
+                            )
+                            return
+                        raise
+                    if isinstance(exc, Exception):
+                        signals.apply_finished.emit(
+                            task, False, [], "Import Failed", str(exc), ""
+                        )
+                        return
+                    raise
+
+                signals.apply_finished.emit(
+                    task,
+                    True,
+                    updated_library,
+                    "",
+                    "",
+                    f"Imported {len(merged_incoming)} action(s).",
+                )
+            except Exception as exc:
+                logger.exception("Unexpected error applying bundle import")
+                signals.apply_finished.emit(
+                    task, False, [], "Import Failed", str(exc), ""
+                )
 
         self._submit_task(_work, signals)
 
