@@ -149,6 +149,11 @@ def test_split_and_merge_preserves_exact_ordering_and_clamps_orphans(
     extra_records = [
         *records,
         DisabledActionRecord(
+            action=_make_action("d1", "Duplicate Disabled", enabled=False),
+            insert_after_id="e1",
+            relative_index=2,
+        ),
+        DisabledActionRecord(
             action=_make_action("e2", "Duplicate", enabled=False),
             insert_after_id="e1",
             relative_index=1,

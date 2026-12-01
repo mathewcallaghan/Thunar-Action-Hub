@@ -279,6 +279,16 @@ def test_serialize_rejects_invalid_xml_1_0_control_characters_and_surrogates() -
     xml_out = parser.serialize([valid])
     assert parser.parse_string(xml_out)[0].command == "echo\tline1\nline2"
 
+    with pytest.raises(UcaParseError):
+        parser.parse_string("<actions><action><name>\ud800</name></action></actions>")
+    saved_defused = uca_parser._DEFUSED_XML
+    try:
+        uca_parser._DEFUSED_XML = None
+        with pytest.raises(UcaParseError):
+            parser.parse_string("<actions><action><name>\ud800</name></action></actions>")
+    finally:
+        uca_parser._DEFUSED_XML = saved_defused
+
 
 def test_parse_deduplicates_duplicate_unique_ids(
     caplog: pytest.LogCaptureFixture,

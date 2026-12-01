@@ -765,6 +765,9 @@ def test_wait_for_thunar_exit_polls_proc_and_handles_timeout(
     zombie_pid.mkdir()
     (zombie_pid / "cmdline").write_bytes(b"")
 
+    vanished_pid = proc_root / "103"
+    vanished_pid.mkdir()
+
     assert _is_thunar_running(proc_root) is False
     assert _wait_for_thunar_exit(proc_root=proc_root) is True
 
@@ -773,16 +776,38 @@ def test_wait_for_thunar_exit_polls_proc_and_handles_timeout(
     (thunar_pid / "cmdline").write_bytes(b"/usr/bin/thunar\x00--daemon\x00")
     assert _is_thunar_running(proc_root) is True
 
-    # Different UID processes must be ignored.
+    # Different UID processes must be ignored without breaking proc_root.is_dir().
     real_stat = Path.stat
 
     class _FakeStat:
-        def __init__(self, uid: int) -> None:
+        def __init__(self, orig: os.stat_result, uid: int) -> None:
+            self._orig = orig
             self.st_uid = uid
 
-    monkeypatch.setattr(Path, "stat", lambda _self: _FakeStat(os.getuid() + 1))
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._orig, name)
+
+    def _fake_stat(self_path: Path, *, follow_symlinks: bool = True) -> object:
+        orig = real_stat(self_path, follow_symlinks=follow_symlinks)
+        if self_path.parent == proc_root:
+            return _FakeStat(orig, os.getuid() + 1)
+        return orig
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
     assert _is_thunar_running(proc_root) is False
     monkeypatch.setattr(Path, "stat", real_stat)
+
+    # Unreadable /proc directory fails safely as not running.
+    real_iterdir = Path.iterdir
+    monkeypatch.setattr(
+        Path,
+        "iterdir",
+        lambda self_path: (_ for _ in ()).throw(OSError("denied"))
+        if self_path == proc_root
+        else real_iterdir(self_path),
+    )
+    assert _is_thunar_running(proc_root) is False
+    monkeypatch.setattr(Path, "iterdir", real_iterdir)
 
     # Polls until the thunar process exits.
     sleep_calls = 0
