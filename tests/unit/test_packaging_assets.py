@@ -41,7 +41,7 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     assert 'export GIO_EXTRA_MODULES=""' in build_text
     assert 'export QT_IM_MODULE="${QT_IM_MODULE:-compose}"' in build_text
     assert 'export XMODIFIERS="${XMODIFIERS:-@im=none}"' in build_text
-    assert "gcc -print-multiarch" in build_text
+    assert """find "$APPDIR" -name 'libxkbcommon*.so*' -delete""" in build_text
     assert (
         'export TAH_ORIG_LD_LIBRARY_PATH="${TAH_ORIG_LD_LIBRARY_PATH:-${LD_LIBRARY_PATH:-}}"'
         in build_text

@@ -74,28 +74,8 @@ python3 -m PyInstaller \
 
 cp -a "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub/." "$APPDIR/usr/bin/"
 
-XKB_SEARCH_DIRS=("/usr/lib/${ARCH}-linux-gnu")
-if command -v gcc >/dev/null 2>&1; then
-    MULTIARCH_TRIPLET="$(gcc -print-multiarch 2>/dev/null || true)"
-    if [ -n "${MULTIARCH_TRIPLET}" ] && [ "${MULTIARCH_TRIPLET}" != "${ARCH}-linux-gnu" ]; then
-        XKB_SEARCH_DIRS+=("/usr/lib/${MULTIARCH_TRIPLET}")
-    fi
-fi
-XKB_SEARCH_DIRS+=("/usr/lib64" "/usr/lib")
-
-for lib_dir in "${XKB_SEARCH_DIRS[@]}"; do
-    [ -d "${lib_dir}" ] || continue
-    found_xkb=false
-    for xkb_lib in "${lib_dir}"/libxkbcommon*.so*; do
-        if [ -f "${xkb_lib}" ]; then
-            cp -aL "${xkb_lib}" "$APPDIR/usr/lib/" 2>/dev/null || true
-            found_xkb=true
-        fi
-    done
-    if [ "${found_xkb}" = "true" ]; then
-        break
-    fi
-done
+# Exclude libxkbcommon from the AppImage so Qt uses host libraries matched to host XKB keymaps.
+find "$APPDIR" -name 'libxkbcommon*.so*' -delete
 
 cat << 'APPRUN' > "$APPDIR/AppRun"
 #!/bin/sh
