@@ -105,6 +105,17 @@ for init_file in sorted(pathlib.Path("src").rglob("__init__.py")):
 PY
 )"
 
+if [ -z "$PKG_VER" ]; then
+    echo "ERROR: Could not determine package version from pyproject.toml or src/*/__init__.py." >&2
+    exit 1
+fi
+
+if [ "${VERSION#v}" != "$PKG_VER" ]; then
+    echo "ERROR: Tag '${VERSION}' does not match package version '${PKG_VER}'." >&2
+    echo "Update __version__ in src/thunar_action_hub/__init__.py to '${VERSION#v}', commit, and re-run." >&2
+    exit 1
+fi
+
 # 3. Audit Suite Gate
 echo "===> Running pre-release audit suite..."
 ./scripts/audit.sh
@@ -114,12 +125,7 @@ echo ""
 echo "=== RELEASE CONFIRMATION ==="
 echo "Target Tag:      ${VERSION}"
 echo "Target Branch:   ${CURRENT_BRANCH}"
-if [ -n "$PKG_VER" ]; then
-    echo "Package Version: ${PKG_VER}"
-    if [ "${VERSION#v}" != "$PKG_VER" ]; then
-        echo "WARNING:         Tag '${VERSION}' does not match package version '${PKG_VER}'!"
-    fi
-fi
+echo "Package Version: ${PKG_VER}"
 echo "Audit Suite:     PASSED"
 echo "============================="
 

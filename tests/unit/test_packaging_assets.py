@@ -2,6 +2,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import thunar_action_hub
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -74,3 +76,20 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     assert "SHA256SUMS.txt" in release_text
     assert "./scripts/build_appimage.sh" in release_text
     assert "APPIMAGETOOL=" in release_text
+
+    release_script = REPO_ROOT / "scripts" / "release.sh"
+    assert release_script.exists()
+    assert os.access(release_script, os.X_OK)
+    res_rel = subprocess.run(
+        ["bash", "-n", str(release_script)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rel.returncode == 0, res_rel.stderr
+    rel_script_text = release_script.read_text(encoding="utf-8")
+    assert 'if [ "${VERSION#v}" != "$PKG_VER" ]; then' in rel_script_text
+    assert "ERROR: Tag '${VERSION}' does not match package version" in rel_script_text
+    assert thunar_action_hub.__version__ in (
+        REPO_ROOT / "src" / "thunar_action_hub" / "__init__.py"
+    ).read_text(encoding="utf-8")
