@@ -1,5 +1,6 @@
 import importlib
 import importlib.metadata
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -15,9 +16,13 @@ def test_package_imports_with_version(monkeypatch: pytest.MonkeyPatch) -> None:
     def _missing(_name: str) -> str:
         raise importlib.metadata.PackageNotFoundError("thunar-action-hub")
 
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    expected_version = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
     monkeypatch.setattr(importlib.metadata, "version", _missing)
     reloaded = importlib.reload(thunar_action_hub)
-    assert reloaded.__version__ == "0.1.5"
+    assert reloaded.__version__ == expected_version
     monkeypatch.undo()
     importlib.reload(thunar_action_hub)
 
