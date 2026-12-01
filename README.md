@@ -1,3 +1,9 @@
+<p align="center">
+  <br>
+<img src="assets/logo-pill.png" alt="Thunar Action Hub logo" width="360">
+  <br>
+</p>
+
 # Thunar Action Hub
 
 Thunar Action Hub is a desktop management application built with Python 3 and PyQt6 for the Xfce Thunar File Manager. It simplifies creating, organising, auditing, packaging, and backing up custom context-menu actions (`uca.xml`) through a clean graphical interface.
