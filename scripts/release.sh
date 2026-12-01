@@ -25,7 +25,7 @@ if [ "$#" -eq 1 ]; then
 else
     if ! read -r -p "Enter release version tag (e.g. v0.1.0): " VERSION; then
         echo ""
-        echo "Error: No version tag provided." >&2
+        echo "ERROR: No version tag provided." >&2
         exit 1
     fi
 fi
@@ -34,93 +34,119 @@ VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
 VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
 
 if [ -z "$VERSION" ]; then
-    echo "Error: Version tag cannot be empty." >&2
+    echo "ERROR: Version tag cannot be empty." >&2
     exit 1
 fi
 
-if [[ "$VERSION" != v* ]]; then
-    VERSION="v$VERSION"
+if [[ ! "$VERSION" =~ ^v ]]; then
+    VERSION="v${VERSION}"
 fi
 
-if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-    echo "Error: Invalid semver tag '$VERSION'. Expected format: vMAJOR.MINOR.PATCH (e.g. v0.1.0)." >&2
+if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "ERROR: Invalid semver format '${VERSION}'. Expected format: vX.Y.Z (e.g. v0.1.0)" >&2
     exit 1
 fi
 
 # 2. Pre-flight Git State Checks
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "Error: Not inside a git repository." >&2
+    echo "ERROR: Not inside a git repository." >&2
     exit 1
 fi
 
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-if [ "$CURRENT_BRANCH" != "main" ]; then
-    echo "Error: Releases must be created from 'main' (current branch: '$CURRENT_BRANCH')." >&2
+if [ "$CURRENT_BRANCH" != "main" ] && [ "$CURRENT_BRANCH" != "master" ]; then
+    echo "ERROR: Must be on 'main' or 'master' branch to release (current: '${CURRENT_BRANCH}')." >&2
     exit 1
 fi
 
 if [ -n "$(git status --porcelain)" ]; then
-    echo "Error: Working directory is not clean. Commit or stash changes before releasing." >&2
+    echo "ERROR: Working tree has uncommitted changes. Please commit or stash before releasing." >&2
     exit 1
 fi
 
-if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null 2>&1; then
-    echo "Error: Tag '$VERSION' already exists locally." >&2
+if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null 2>&1; then
+    echo "ERROR: Tag '${VERSION}' already exists locally." >&2
     exit 1
 fi
 
 if ! ORIGIN_URL="$(git remote get-url origin 2>/dev/null)"; then
-    echo "Error: Git remote 'origin' is not configured." >&2
+    echo "ERROR: Git remote 'origin' is not configured." >&2
     exit 1
 fi
 
-if ! REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/$VERSION")"; then
-    echo "Error: Failed to query remote tags from 'origin'." >&2
+if ! REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/${VERSION}")"; then
+    echo "ERROR: Failed to query remote tags from 'origin'." >&2
     exit 1
 fi
 
 if [ -n "$REMOTE_TAG" ]; then
-    echo "Error: Tag '$VERSION' already exists on remote 'origin'." >&2
+    echo "ERROR: Tag '${VERSION}' already exists on remote 'origin'." >&2
     exit 1
 fi
 
+PKG_VER="$(python3 - << 'PY'
+import pathlib
+import re
+import tomllib
+
+pyproject = pathlib.Path("pyproject.toml")
+if pyproject.is_file():
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    ver = data.get("project", {}).get("version")
+    if isinstance(ver, str) and ver.strip():
+        print(ver.strip())
+        raise SystemExit(0)
+
+for init_file in sorted(pathlib.Path("src").rglob("__init__.py")):
+    match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_file.read_text(encoding="utf-8"))
+    if match:
+        print(match.group(1).strip())
+        raise SystemExit(0)
+PY
+)"
+
 # 3. Audit Suite Gate
-echo "Running pre-release audit suite..."
+echo "===> Running pre-release audit suite..."
 ./scripts/audit.sh
 
 # 4. Dry-Run Confirmation
-cat << SUMMARY
+echo ""
+echo "=== RELEASE CONFIRMATION ==="
+echo "Target Tag:      ${VERSION}"
+echo "Target Branch:   ${CURRENT_BRANCH}"
+if [ -n "$PKG_VER" ]; then
+    echo "Package Version: ${PKG_VER}"
+    if [ "${VERSION#v}" != "$PKG_VER" ]; then
+        echo "WARNING:         Tag '${VERSION}' does not match package version '${PKG_VER}'!"
+    fi
+fi
+echo "Audit Suite:     PASSED"
+echo "============================="
 
-=== RELEASE CONFIRMATION ===
-Target Version: $VERSION
-Target Branch:  main
-Audit Passed:   YES
-Action:         Create annotated tag & push to origin
-
-SUMMARY
-
-if ! read -r -p "Proceed with release? [y/N]: " CONFIRM; then
+if ! read -r -p "Proceed with creating and pushing tag '${VERSION}'? [y/N]: " CONFIRM; then
     echo ""
     echo "Release cancelled."
     exit 0
 fi
 
-if [[ "$CONFIRM" != "y" && "$CONFIRM" != "Y" ]]; then
+if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
     echo "Release cancelled."
     exit 0
 fi
 
 # 5. Tag & Push
-git tag -a "$VERSION" -m "Release $VERSION"
-git push origin main
+echo "===> Tagging ${VERSION}..."
+git tag -a "$VERSION" -m "Release ${VERSION}"
+
+echo "===> Pushing branch and tag to GitHub..."
+git push origin "$CURRENT_BRANCH"
 git push origin "$VERSION"
 
-WORKFLOW_URL="https://github.com/thunar-action-hub/thunar-action-hub/actions/workflows/release.yml"
+echo ""
 if [[ "$ORIGIN_URL" =~ ^https?://github\.com/([^/]+/[^/.]+)(\.git)?$ ]]; then
-    WORKFLOW_URL="https://github.com/${BASH_REMATCH[1]}/actions/workflows/release.yml"
+    echo "Release ${VERSION} published! Monitor workflow: https://github.com/${BASH_REMATCH[1]}/actions/workflows/release.yml"
 elif [[ "$ORIGIN_URL" =~ ^git@github\.com:([^/]+/[^/.]+)(\.git)?$ ]]; then
-    WORKFLOW_URL="https://github.com/${BASH_REMATCH[1]}/actions/workflows/release.yml"
+    echo "Release ${VERSION} published! Monitor workflow: https://github.com/${BASH_REMATCH[1]}/actions/workflows/release.yml"
+else
+    echo "Release ${VERSION} published! Check progress under GitHub Actions."
 fi
-
-echo "Release $VERSION pushed successfully."
-echo "Monitor the release build at: $WORKFLOW_URL"
