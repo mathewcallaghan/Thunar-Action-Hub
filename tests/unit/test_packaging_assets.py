@@ -61,7 +61,9 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
     assert "export QT_NO_XDG_DESKTOP_PORTAL=1" in build_text
     assert "libxkbcommon*.so*" in build_text
     assert "libxkbcommon-x11.so.0" in build_text
+    assert "libxcb-cursor.so.0" in build_text
     assert "libxcb-cursor*.so*" in build_text
+    assert "libxcb-xkb*.so*" in build_text
     assert 'exec "$HERE/usr/bin/thunar-action-hub" "$@"' in build_text
     assert "icon-small.svg" in build_text
     assert "icon-large.svg" in build_text
@@ -70,11 +72,17 @@ def test_packaging_scripts_and_workflows_exist_and_parse() -> None:
 
     ci_text = ci_yml.read_text(encoding="utf-8")
     assert "./scripts/audit.sh" in ci_text
+    assert "libxcb-cursor0" in ci_text
+    assert "libxkbcommon-x11-0" in ci_text
+    assert "libxcb-xkb1" in ci_text
+    assert "libfuse2" in ci_text
 
     release_text = release_yml.read_text(encoding="utf-8")
     assert "ubuntu-22.04" in release_text
     assert "libxcb-cursor0" in release_text
     assert "libxkbcommon-x11-0" in release_text
+    assert "libxcb-xkb1" in release_text
+    assert "libfuse2" in release_text
     assert "continuous" not in release_text
     assert "sha256sum -c -" in release_text
     assert "SHA256SUMS.txt" in release_text

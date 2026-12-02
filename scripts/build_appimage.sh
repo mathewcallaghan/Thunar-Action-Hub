@@ -34,6 +34,39 @@ case "$ARCH" in
         ;;
 esac
 
+XKB_SEARCH_DIRS=("/usr/lib/${ARCH}-linux-gnu" "/lib/${ARCH}-linux-gnu")
+if command -v gcc >/dev/null 2>&1; then
+    MULTIARCH_TRIPLET="$(gcc -print-multiarch 2>/dev/null || true)"
+    if [ -n "${MULTIARCH_TRIPLET}" ] && [ "${MULTIARCH_TRIPLET}" != "${ARCH}-linux-gnu" ]; then
+        XKB_SEARCH_DIRS+=("/usr/lib/${MULTIARCH_TRIPLET}" "/lib/${MULTIARCH_TRIPLET}")
+    fi
+fi
+XKB_SEARCH_DIRS+=("/usr/lib64" "/usr/lib" "/lib64" "/lib")
+
+echo "--> Validating host system build libraries..."
+MISSING_DEPS=()
+for lib in libxkbcommon-x11.so.0 libxcb-cursor.so.0; do
+    found_dep=false
+    if PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep -qF "$lib"; then
+        found_dep=true
+    else
+        for lib_dir in "${XKB_SEARCH_DIRS[@]}"; do
+            if [ -e "${lib_dir}/${lib}" ]; then
+                found_dep=true
+                break
+            fi
+        done
+    fi
+    if [ "$found_dep" != "true" ]; then
+        MISSING_DEPS+=("$lib")
+    fi
+done
+if [ ${#MISSING_DEPS[@]} -ne 0 ]; then
+    echo "ERROR: Missing required build dependencies on host: ${MISSING_DEPS[*]}" >&2
+    echo "Please install them (e.g. 'sudo apt-get install libxkbcommon-x11-0 libxcb-cursor0') before building." >&2
+    exit 1
+fi
+
 TOOLS_DIR="$ROOT_DIR/build/tools"
 APPIMAGETOOL_BIN="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 if [ -z "$APPIMAGETOOL_BIN" ]; then
@@ -101,33 +134,29 @@ python3 -m PyInstaller \
 
 cp -a "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub/." "$APPDIR/usr/bin/"
 
-# Ensure libxkbcommon and libxkbcommon-x11 are present in usr/lib for clean host systems.
-find "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub" -name 'libxkbcommon*.so*' \
+# Ensure PyInstaller-bundled and host XKB/XCB libraries are present in usr/lib.
+find "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub" \
+    \( -name 'libxkbcommon*.so*' -o -name 'libxcb-cursor*.so*' -o -name 'libxcb-xkb*.so*' \) \
     -exec cp -aL {} "$APPDIR/usr/lib/" \;
 
-for lib_dir in \
-    "/usr/lib/${ARCH}-linux-gnu" \
-    "/lib/${ARCH}-linux-gnu" \
-    "/usr/lib64" \
-    "/usr/lib" \
-    "/lib"; do
-    [ -d "$lib_dir" ] || continue
-    for x_lib in "$lib_dir"/libxkbcommon*.so*; do
-        if [ -e "$x_lib" ] && [ ! -e "$APPDIR/usr/lib/$(basename "$x_lib")" ]; then
-            cp -a "$x_lib" "$APPDIR/usr/lib/"
-        fi
-    done
-    for x_lib in "$lib_dir"/libxcb-cursor*.so*; do
-        if [ -e "$x_lib" ] && [ ! -e "$APPDIR/usr/lib/$(basename "$x_lib")" ]; then
-            cp -a "$x_lib" "$APPDIR/usr/lib/"
+for lib_dir in "${XKB_SEARCH_DIRS[@]}"; do
+    [ -d "${lib_dir}" ] || continue
+    for target_lib in \
+        "${lib_dir}"/libxkbcommon*.so* \
+        "${lib_dir}"/libxcb-cursor*.so* \
+        "${lib_dir}"/libxcb-xkb*.so*; do
+        if [ -f "${target_lib}" ] && [ ! -e "$APPDIR/usr/lib/$(basename "${target_lib}")" ]; then
+            cp -aL "${target_lib}" "$APPDIR/usr/lib/"
         fi
     done
 done
 
-if ! find "$APPDIR/usr/lib" "$APPDIR/usr/bin" -name 'libxkbcommon-x11.so.0' -print -quit | grep -q .; then
-    echo "Error: libxkbcommon-x11.so.0 not found in AppDir (install libxkbcommon-x11-0)." >&2
-    exit 1
-fi
+for req_lib in libxkbcommon-x11.so.0 libxcb-cursor.so.0; do
+    if [ ! -f "$APPDIR/usr/lib/$req_lib" ]; then
+        echo "ERROR: Required library '$req_lib' was not bundled into $APPDIR/usr/lib/." >&2
+        exit 1
+    fi
+done
 
 cat << 'APPRUN' > "$APPDIR/AppRun"
 #!/bin/sh
