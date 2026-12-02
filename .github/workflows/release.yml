@@ -29,6 +29,7 @@ jobs:
             libfontconfig1 \
             libgl1 \
             libxcb-cursor0 \
+            libxkbcommon-x11-0 \
             libxkbcommon0
 
       - name: Set up Python 3.11

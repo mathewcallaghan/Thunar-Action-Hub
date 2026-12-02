@@ -101,8 +101,33 @@ python3 -m PyInstaller \
 
 cp -a "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub/." "$APPDIR/usr/bin/"
 
-# Exclude libxkbcommon from the AppImage so Qt uses host libraries matched to host XKB keymaps.
-find "$APPDIR" -name 'libxkbcommon*.so*' -delete
+# Ensure libxkbcommon and libxkbcommon-x11 are present in usr/lib for clean host systems.
+find "$BUILD_ROOT/pyinstaller-dist/thunar-action-hub" -name 'libxkbcommon*.so*' \
+    -exec cp -aL {} "$APPDIR/usr/lib/" \;
+
+for lib_dir in \
+    "/usr/lib/${ARCH}-linux-gnu" \
+    "/lib/${ARCH}-linux-gnu" \
+    "/usr/lib64" \
+    "/usr/lib" \
+    "/lib"; do
+    [ -d "$lib_dir" ] || continue
+    for x_lib in "$lib_dir"/libxkbcommon*.so*; do
+        if [ -e "$x_lib" ] && [ ! -e "$APPDIR/usr/lib/$(basename "$x_lib")" ]; then
+            cp -a "$x_lib" "$APPDIR/usr/lib/"
+        fi
+    done
+    for x_lib in "$lib_dir"/libxcb-cursor*.so*; do
+        if [ -e "$x_lib" ] && [ ! -e "$APPDIR/usr/lib/$(basename "$x_lib")" ]; then
+            cp -a "$x_lib" "$APPDIR/usr/lib/"
+        fi
+    done
+done
+
+if ! find "$APPDIR/usr/lib" "$APPDIR/usr/bin" -name 'libxkbcommon-x11.so.0' -print -quit | grep -q .; then
+    echo "Error: libxkbcommon-x11.so.0 not found in AppDir (install libxkbcommon-x11-0)." >&2
+    exit 1
+fi
 
 cat << 'APPRUN' > "$APPDIR/AppRun"
 #!/bin/sh
