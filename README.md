@@ -8,6 +8,12 @@
 
 Thunar Action Hub is a desktop management application built with Python 3 and PyQt6 for the Xfce Thunar File Manager. It simplifies creating, organising, auditing, packaging, and backing up custom context-menu actions (`uca.xml`) through a clean graphical interface.
 
+<p align="center">
+<br>
+<img src="assets/screenshots/tah-light-theme.png" alt="Thunar Action Hub light theme" width="1142">
+<br>
+</p>
+
 ## Overview
 
 Thunar's User Custom Actions (`uca.xml`) system allows users to extend the Xfce file manager with custom context-menu commands. Managing complex action collections manually can lead to syntax errors, missing binary dependencies, misplaced custom scripts, and tedious configuration.
