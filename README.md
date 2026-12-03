@@ -27,12 +27,18 @@ Thunar Action Hub solves these challenges by providing:
 
 ## ⚡ Why Thunar Action Hub?
 
-In an era of cloud AI models and probabilistic agents, **Thunar Action Hub** focuses on what desktop workflows need most: **100% deterministic local automation, instant execution, and zero friction.**
+AI is transforming how we interact with computers and making it easier than ever to create software and solve problems. That's a positive development, but not every task needs an AI model.
 
-* **Zero Hallucination Risk**: File transformations (converting images, renaming, splitting PDFs) run identically every time with no unexpected syntax variations.
-* **Instant & Offline**: Executes locally in milliseconds with zero API token costs, zero network latency, and complete filesystem privacy.
-* **The AI + Local Hybrid Workflow**: Use AI tools to write or refine complex shell scripts, then manage and trigger them reliably via right-click context menus.
-* **Pre-Flight Safety**: Built-in dependency auditing detects missing binaries or non-executable scripts before you run them, preventing silent execution errors.
+There is an important distinction between solving a new problem and repeatedly performing a known operation. When a workflow is understood and its steps are defined, traditional automation is often the more efficient solution. It is predictable, repeatable, fast and doesn't need to reinvent the process every time it runs.
+
+As more computing workflows become dependent on centralised cloud AI services, local automation also offers something increasingly valuable: independence. No API costs, unnecessary network dependencies or requirement to send files to external services.
+
+Thunar Action Hub embraces this approach: use intelligence to develop solutions, then use reliable automation to execute them.
+
+* Predictable Execution: File transformations (converting images, renaming, splitting PDFs) follow defined instructions and produce consistent results. No unexpected AI-generated variations between runs.
+* Instant & Local: Actions execute directly on your machine, without API token costs, cloud dependencies or unnecessary network latency. Your files remain local.
+* The AI + Local Hybrid Workflow: Use AI tools to write or refine complex shell scripts, then manage and trigger them reliably via right-click context menus.
+* Pre-Flight Auditing: Built-in dependency auditing detects missing binaries or non-executable scripts before you run them, helping prevent execution errors.
 
 ## ✅️ Key Features
 
