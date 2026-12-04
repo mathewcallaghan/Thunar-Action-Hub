@@ -639,9 +639,10 @@ def test_restart_thunar_button_invokes_thunar_quit_safely(
             cmd: list[str],
             *,
             start_new_session: bool = False,
+            cwd: Path | None = None,
             **_kwargs: object,
         ) -> None:
-            events.append(("popen", list(cmd), start_new_session))
+            events.append(("popen", list(cmd), start_new_session, cwd))
 
     wait_calls: list[int] = []
     monkeypatch.delenv("TAH_ORIG_LD_LIBRARY_PATH", raising=False)
@@ -673,7 +674,7 @@ def test_restart_thunar_button_invokes_thunar_quit_safely(
     win.wait_for_pending_tasks()
     assert events == [
         ("run", ["thunar", "-q"], False),
-        ("popen", ["thunar"], True),
+        ("popen", ["thunar"], True, Path.home()),
     ]
     assert wait_calls == [1]
     assert bar.currentMessage() == "Thunar restarted."

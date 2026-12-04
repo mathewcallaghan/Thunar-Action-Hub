@@ -1676,6 +1676,7 @@ class MainWindow(QMainWindow):
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
+                        cwd=Path.home(),
                         env=child_env,
                     )
                 else:
@@ -1687,6 +1688,7 @@ class MainWindow(QMainWindow):
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
+                        cwd=Path.home(),
                     )
             except (OSError, subprocess.SubprocessError) as exc:
                 signals.restart_finished.emit(task, str(exc))
