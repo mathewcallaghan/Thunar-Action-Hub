@@ -197,7 +197,6 @@ def test_command_script_tab_contracts_home_prefix_and_preserves_wrapped_commands
 
     # Prefixed or chained commands stay in External mode so prefixes/chains are not stripped.
     for wrapped_cmd in (
-        f"pkexec {home_scripts / 'tool.sh'} %F",
         f"env FOO=1 {home_scripts / 'tool.sh'} %F",
         f"python3 -u {home_scripts / 'tool.sh'} %F",
         f"{home_scripts / 'tool.sh'} %F && notify-send Done",

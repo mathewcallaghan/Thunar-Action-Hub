@@ -6,8 +6,10 @@ from typing import Any, cast
 
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLineEdit,
     QPlainTextEdit,
@@ -88,6 +90,36 @@ class ScriptEditorWidget(QWidget):
         form.addRow("Interpreter / Shebang:", self.template_combo)
         root.addLayout(form)
 
+        exec_group = QGroupBox("Execution Options", self)
+        exec_layout = QVBoxLayout(exec_group)
+        exec_layout.setSpacing(4)
+
+        self.run_in_terminal_cb = QCheckBox("Open in a terminal window", exec_group)
+        self.run_in_terminal_cb.setToolTip(
+            "Check this if your script produces text output you need to see."
+        )
+
+        self.pause_terminal_cb = QCheckBox("Keep window open after finished", exec_group)
+        self.pause_terminal_cb.setToolTip(
+            "Prevents the terminal window from closing automatically so you can read output."
+        )
+        self.pause_terminal_cb.setEnabled(False)
+
+        self.require_admin_cb = QCheckBox(
+            "Require administrator password (for system actions)",
+            exec_group,
+        )
+        self.require_admin_cb.setToolTip(
+            "Prompts for your administrator password before executing (uses pkexec)."
+        )
+
+        exec_layout.addWidget(self.run_in_terminal_cb)
+        exec_layout.addWidget(self.pause_terminal_cb)
+        exec_layout.addWidget(self.require_admin_cb)
+        root.addWidget(exec_group)
+
+        self.run_in_terminal_cb.toggled.connect(self._on_terminal_toggled)
+
         self.editor = QPlainTextEdit(self)
         mono = QFont("Monospace")
         mono.setStyleHint(QFont.StyleHint.TypeWriter)
@@ -97,6 +129,31 @@ class ScriptEditorWidget(QWidget):
 
     def _on_filename_edited(self, _text: str) -> None:
         self._filename_dirty = True
+
+    def _on_terminal_toggled(self, checked: bool) -> None:
+        self.pause_terminal_cb.setEnabled(checked)
+        if not checked:
+            self.pause_terminal_cb.setChecked(False)
+
+    def execution_options(self) -> tuple[bool, bool, bool]:
+        """Return (run_in_terminal, pause_after_finish, require_admin)."""
+        return (
+            self.run_in_terminal_cb.isChecked(),
+            self.pause_terminal_cb.isChecked(),
+            self.require_admin_cb.isChecked(),
+        )
+
+    def set_execution_options(
+        self,
+        *,
+        run_in_terminal: bool = False,
+        pause_after_finish: bool = False,
+        require_admin: bool = False,
+    ) -> None:
+        self.run_in_terminal_cb.setChecked(run_in_terminal)
+        self.pause_terminal_cb.setEnabled(run_in_terminal)
+        self.pause_terminal_cb.setChecked(pause_after_finish if run_in_terminal else False)
+        self.require_admin_cb.setChecked(require_admin)
 
     def selected_shebang(self) -> str:
         raw: object = self.template_combo.currentData()
