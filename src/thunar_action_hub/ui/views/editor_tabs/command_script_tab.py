@@ -26,6 +26,12 @@ from thunar_action_hub.ui.views.editor_tabs.script_editor_widget import (
     ScriptEditorWidget,
     slugify_script_name,
 )
+from thunar_action_hub.utils.desktop_launcher import (
+    build_terminal_command,
+    migrate_legacy_command,
+    strip_pkexec_prefix,
+    unwrap_terminal_command,
+)
 
 _THUNAR_PARAM_RE = re.compile(r"%(?:[fFdDnNuU]|%)")
 _THUNAR_PARAMS: tuple[tuple[str, str], ...] = (
@@ -42,53 +48,7 @@ _THUNAR_PARAMS: tuple[tuple[str, str], ...] = (
 _SHELL_OPERATOR_TOKEN_RE = re.compile(r"^[;|&<>]+$")
 _DIRECT_INTERPRETERS = frozenset({"bash", "dash", "sh", "zsh", "python", "python3"})
 _SHELL_META_CHARS = frozenset("'\"\\$`();&|*?![]{}<>~")
-_EXO_TERMINAL_RE = re.compile(r"^exo-open\s+--launch\s+TerminalEmulator\s+(.+)$")
-_XFCE_TERM_X_RE = re.compile(r"^xfce4-terminal\s+-x\s+(.+)$")
-_XFCE_TERM_E_RE = re.compile(r'^xfce4-terminal\s+-e\s+(?:"(.*)"|\'(.*)\'|(.+))$')
-_BASH_C_RE = re.compile(r"^(?:bash|sh)\s+-c\s+'(.*)'$")
-_READ_PAUSE_RE = re.compile(r";\s*(?:echo\s*;?\s*)?read\s+-n\s+1.*$")
-_DOUBLE_QUOTE_UNESCAPE_RE = re.compile(r'\\(["\\])')
-
-
-def _unwrap_bash_pause(inner: str) -> tuple[bool, str]:
-    bash_match = _BASH_C_RE.match(inner)
-    if bash_match is None:
-        return False, inner
-    sub_cmd = bash_match.group(1).strip()
-    pause_term = bool(_READ_PAUSE_RE.search(sub_cmd))
-    if pause_term:
-        sub_cmd = _READ_PAUSE_RE.sub("", sub_cmd).strip()
-    return pause_term, sub_cmd.replace("'\\''", "'").strip()
-
-
-def _unwrap_terminal_command(command: str) -> tuple[bool, bool, str]:
-    exo_match = _EXO_TERMINAL_RE.match(command)
-    if exo_match is not None:
-        inner = exo_match.group(1).strip()
-        pause_term, unwrapped = _unwrap_bash_pause(inner)
-        return True, pause_term, unwrapped
-
-    xfce_x_match = _XFCE_TERM_X_RE.match(command)
-    if xfce_x_match is not None:
-        inner = xfce_x_match.group(1).strip()
-        pause_term, unwrapped = _unwrap_bash_pause(inner)
-        return True, pause_term, unwrapped
-
-    xfce_e_match = _XFCE_TERM_E_RE.match(command)
-    if xfce_e_match is not None:
-        dq_inner = xfce_e_match.group(1)
-        sq_inner = xfce_e_match.group(2)
-        bare_inner = xfce_e_match.group(3)
-        if dq_inner is not None:
-            inner = _DOUBLE_QUOTE_UNESCAPE_RE.sub(r"\1", dq_inner).strip()
-        elif sq_inner is not None:
-            inner = sq_inner.replace("'\\''", "'").strip()
-        else:
-            inner = (bare_inner or "").strip()
-        pause_term, unwrapped = _unwrap_bash_pause(inner)
-        return True, pause_term, unwrapped
-
-    return False, False, command
+__all__ = ["CommandScriptTab", "migrate_legacy_command"]
 
 
 def _format_param_tokens(command: str, start_tok_idx: int) -> str:
@@ -339,11 +299,18 @@ class CommandScriptTab(QWidget):
         suggested_name: str = "",
         duplicate_mode: bool = False,
     ) -> None:
-        run_in_term, pause_term, raw_command = _unwrap_terminal_command(command.strip())
-        req_admin = False
-        if raw_command.startswith("pkexec "):
-            req_admin = True
-            raw_command = raw_command[7:].strip()
+        run_in_term, pause_term, raw_command, alt_command = unwrap_terminal_command(
+            command.strip()
+        )
+        req_admin, candidate_cmd = strip_pkexec_prefix(raw_command)
+        match = self._find_managed_target(candidate_cmd)
+
+        if match is None and alt_command is not None:
+            alt_admin, alt_candidate = strip_pkexec_prefix(alt_command)
+            alt_match = self._find_managed_target(alt_candidate)
+            if alt_match is not None:
+                req_admin = alt_admin
+                match = alt_match
 
         self.script_editor.set_execution_options(
             run_in_terminal=run_in_term,
@@ -353,7 +320,6 @@ class CommandScriptTab(QWidget):
 
         self.command_edit.setText(command)
         self._update_command_hint(command)
-        match = self._find_managed_target(raw_command)
         if match is not None:
             matched_root, rel_name, params = match
             target_root = (
@@ -422,11 +388,7 @@ class CommandScriptTab(QWidget):
             core_cmd = f"pkexec {core_cmd}"
 
         if run_in_term:
-            if pause_term:
-                pause_snippet = '; echo; read -n 1 -s -r -p "Press any key to close..."'
-                escaped_for_bash = f"{core_cmd}{pause_snippet}".replace("'", "'\\''")
-                return f"exo-open --launch TerminalEmulator bash -c '{escaped_for_bash}'"
-            return f"exo-open --launch TerminalEmulator {core_cmd}"
+            return build_terminal_command(core_cmd, pause_after_finish=pause_term)
 
         return core_cmd
 

@@ -531,7 +531,24 @@ def _has_shebang(path: Path) -> bool:
         return False
 
 
+_SPECIAL_BINARY_HINTS: dict[str, str] = {
+    "exo-open": (
+        "Xfce launcher 'exo-open' is missing. Consider replacing with desktop-agnostic "
+        "'xdg-open' or using TAH's Managed Script mode. "
+        "Install Xfce exo utilities (package: exo-utils / exo)."
+    ),
+    "xfce4-terminal": (
+        "Terminal launcher 'xfce4-terminal' is missing. Consider replacing with "
+        "'x-terminal-emulator' or checking 'Open in a terminal window' in Execution Options. "
+        "Install Xfce Terminal (package: xfce4-terminal)."
+    ),
+}
+
+
 def _hint_for_binary(binary_name: str, *, include_sibling_info: bool) -> str:
+    special = _SPECIAL_BINARY_HINTS.get(binary_name)
+    if special is not None:
+        return special
     suite = _BINARY_TO_SUITE.get(binary_name)
     if suite is None:
         return f"Install '{binary_name}' and ensure it is available on PATH."

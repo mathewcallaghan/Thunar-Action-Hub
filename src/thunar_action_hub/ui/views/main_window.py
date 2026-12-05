@@ -107,6 +107,7 @@ from thunar_action_hub.ui.views.about_dialog import AboutDialog
 from thunar_action_hub.ui.views.action_editor_dialog import ActionEditorDialog
 from thunar_action_hub.ui.views.settings_dialog import SettingsDialog
 from thunar_action_hub.ui.views.transfer_dialog import DataTransferDialog
+from thunar_action_hub.utils.desktop_launcher import migrate_legacy_command
 
 logger = logging.getLogger(__name__)
 
@@ -507,9 +508,21 @@ def _render_inspector_html(
         for check in status.checks:
             if check.state == "missing":
                 hint = f" — {esc(check.hint)}" if check.hint else ""
+                migrate_link = ""
+                if (
+                    check.target in {"exo-open", "xfce4-terminal"}
+                    and migrate_legacy_command(action.command) != action.command
+                ):
+                    btn_bg = "#2563eb" if dark else "#1d4ed8"
+                    migrate_link = (
+                        " <a href='migrate-legacy:' "
+                        f"style='background:{btn_bg};color:#ffffff;padding:2px 8px;"
+                        "border-radius:4px;text-decoration:none;font-weight:600;'>"
+                        "[ Migrate to Cross-Desktop Action ]</a>"
+                    )
                 warn_lines.append(
                     f"<div style='margin:4px 0;'><b>Missing {esc(check.kind)}:</b> "
-                    f"<code>{esc(check.target)}</code>{hint}</div>"
+                    f"<code>{esc(check.target)}</code>{hint}{migrate_link}</div>"
                 )
             elif check.state == "not_executable":
                 fix_link = ""
@@ -825,9 +838,14 @@ class MainWindow(QMainWindow):
         self.import_script_button.setVisible(False)
         self.fix_script_button = QPushButton("Fix Script (+x)", inspector_box)
         self.fix_script_button.setVisible(False)
+        self.migrate_action_button = QPushButton(
+            "Migrate to Cross-Desktop Action", inspector_box
+        )
+        self.migrate_action_button.setVisible(False)
         script_btn_row.addWidget(self.copy_command_button)
         script_btn_row.addWidget(self.import_script_button)
         script_btn_row.addWidget(self.fix_script_button)
+        script_btn_row.addWidget(self.migrate_action_button)
         script_btn_row.addStretch(1)
         inspector_layout.addLayout(script_btn_row)
 
@@ -879,6 +897,7 @@ class MainWindow(QMainWindow):
         self.copy_command_button.clicked.connect(self._on_copy_command_clicked)
         self.import_script_button.clicked.connect(self._on_import_script_clicked)
         self.fix_script_button.clicked.connect(self._on_fix_selected_script_clicked)
+        self.migrate_action_button.clicked.connect(self._on_migrate_action_clicked)
 
         self.table_view.doubleClicked.connect(lambda _idx: self._on_edit_clicked())
         self.table_view.customContextMenuRequested.connect(self._show_table_context_menu)
@@ -1098,6 +1117,9 @@ class MainWindow(QMainWindow):
         ]
 
     def _on_inspector_anchor_clicked(self, url: QUrl) -> None:
+        if url.scheme() == "migrate-legacy":
+            self._on_migrate_action_clicked()
+            return
         if url.scheme() != "fix-script":
             return
         raw_path = url.path()
@@ -1108,6 +1130,37 @@ class MainWindow(QMainWindow):
         paths = self._selected_repairable_scripts()
         if paths:
             self._on_repair_scripts_requested(paths)
+
+    @staticmethod
+    def _can_migrate_legacy_action(
+        action: Action,
+        status: DependencyStatus | None,
+    ) -> bool:
+        if status is None:
+            return False
+        has_missing_xfce = any(
+            check.state == "missing" and check.target in {"exo-open", "xfce4-terminal"}
+            for check in status.checks
+        )
+        return has_missing_xfce and migrate_legacy_command(action.command) != action.command
+
+    def _on_migrate_action_clicked(self) -> None:
+        row = self._selected_visible_row()
+        action = self._model.action_at(row)
+        if action is None:
+            return
+        migrated = migrate_legacy_command(action.command)
+        if migrated == action.command:
+            return
+        action.command = migrated
+        self._model.update_action(row, action)
+        self._audit_single_action(action)
+        self._select_action_id(action.unique_id)
+        self._refresh_inspector()
+        self._persist_changes()
+        status_bar = self.statusBar()
+        if status_bar is not None:
+            status_bar.showMessage("Migrated action to cross-desktop command", 4000)
 
     @property
     def managed_scripts_dir(self) -> Path:
@@ -1255,6 +1308,7 @@ class MainWindow(QMainWindow):
             self.copy_command_button.setVisible(False)
             self.import_script_button.setVisible(False)
             self.fix_script_button.setVisible(False)
+            self.migrate_action_button.setVisible(False)
             return
 
         row = selected_rows[0] if selected_rows else -1
@@ -1264,6 +1318,7 @@ class MainWindow(QMainWindow):
             self.copy_command_button.setVisible(False)
             self.import_script_button.setVisible(False)
             self.fix_script_button.setVisible(False)
+            self.migrate_action_button.setVisible(False)
             return
 
         status = self._model.status_for(action.unique_id)
@@ -1274,6 +1329,9 @@ class MainWindow(QMainWindow):
         _managed_path, external_match = self._find_action_script_targets(action)
         self.import_script_button.setVisible(external_match is not None)
         self.fix_script_button.setVisible(bool(self._selected_repairable_scripts()))
+        self.migrate_action_button.setVisible(
+            self._can_migrate_legacy_action(action, status)
+        )
 
     def _on_action_toggled(self, _row: int) -> None:
         if getattr(self, "_loading_workspace", False):

@@ -775,3 +775,24 @@ def test_auditor_handles_mid_word_hash_and_word_boundary_comments(
     semi_targets = {c.target: c.state for c in comment_semicolon.checks}
     assert semi_targets == {"notify-send": "ok"}
     assert "missing_tool" not in semi_targets
+
+
+def test_auditor_provides_cross_desktop_migration_hints_for_missing_xfce_launchers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("thunar_action_hub.core.auditor.shutil.which", lambda _name: None)
+    auditor = DependencyAuditor()
+
+    exo_res = auditor.audit_action(_action("exo-open %f"))
+    assert exo_res.overall_state == "missing"
+    exo_hint = exo_res.checks[0].hint
+    assert "xdg-open" in exo_hint
+    assert "Managed Script" in exo_hint
+    assert "exo-utils" in exo_hint
+
+    xfce_term_res = auditor.audit_action(_action('xfce4-terminal -e "htop"'))
+    assert xfce_term_res.overall_state == "missing"
+    term_hint = xfce_term_res.checks[0].hint
+    assert "x-terminal-emulator" in term_hint
+    assert "Open in a terminal window" in term_hint
+    assert "xfce4-terminal" in term_hint
